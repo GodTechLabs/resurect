@@ -4,6 +4,7 @@ import { AuthPage } from "@/pages/AuthPage";
 import { HomePage } from "@/pages/HomePage";
 import { EditorPage } from "@/pages/EditorPage";
 import { InvitePage } from "@/pages/InvitePage";
+import { RestorePage } from "@/pages/RestorePage";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
@@ -22,6 +23,7 @@ export default function App() {
       <Route path="/auth" element={<AuthPage />} />
       <Route path="/" element={<ProtectedRoute><HomePage /></ProtectedRoute>} />
       <Route path="/doc/:id" element={<ProtectedRoute><EditorPage /></ProtectedRoute>} />
+      <Route path="/restore" element={<ProtectedRoute><RestorePage /></ProtectedRoute>} />
       <Route path="/invite/:token" element={<ProtectedRoute><InvitePage /></ProtectedRoute>} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

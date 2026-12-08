@@ -17,6 +17,7 @@ import {
 import { finalHtml } from "@/lib/review";
 import { useAuth } from "@/hooks/useAuth";
 import { useRole, canEdit } from "@/hooks/useRole";
+import { textExport, download as saveBlob } from "@/lib/export-formats";
 import { ShareDialog } from "@/components/ShareDialog";
 
 type SaveState = "saved" | "saving" | "unsaved";
@@ -141,6 +142,16 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
     download(full, `${title || "document"}.html`, "text/html");
   }
 
+  async function exportOffice(format: "docx" | "odt" | "rtf") {
+    const name = `${title || "document"}.${format}`;
+    try {
+      saveBlob(await textExport(finalHtml(liveHtml || doc?.content || ""), format, title), name);
+      toast.success(`Downloaded ${name}`);
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
   function exportTxt() {
     download(htmlToText(finalHtml(liveHtml || doc?.content || "")), `${title || "document"}.txt`, "text/plain");
   }
@@ -255,6 +266,9 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
                 {doc.type === "text" ? (
                   [
                     { label: "📄  PDF", fn: async () => { const el = document.querySelector(".ProseMirror") as HTMLElement | null; if (el) await exportAsPdf(el, title); } },
+                    { label: "📘  Word (.docx)", fn: () => exportOffice("docx") },
+                    { label: "📗  OpenDocument (.odt)", fn: () => exportOffice("odt") },
+                    { label: "📙  Rich Text (.rtf)", fn: () => exportOffice("rtf") },
                     { label: "🌐  HTML", fn: exportHtml },
                     { label: "📝  Plain text", fn: exportTxt },
                     { label: "⌨️  Markdown", fn: exportMarkdown },

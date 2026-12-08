@@ -325,12 +325,14 @@ export function HomePage() {
         {/* ── Features banner ── */}
         <div className="mb-8 grid grid-cols-2 sm:grid-cols-4 gap-3">
           {[
-            { icon: "🔄", label: "Doc Revival", desc: "Restore old damaged docs via OCR", color: "from-green-50 to-emerald-50 dark:from-green-900/20 dark:to-emerald-900/20 border-green-200 dark:border-green-800" },
+            { icon: "🔄", label: "Doc Revival", desc: "Restore faded and damaged pages", to: "/restore", color: "from-green-50 to-emerald-50 dark:from-green-900/20 dark:to-emerald-900/20 border-green-200 dark:border-green-800" },
             { icon: "🤖", label: "AI Assist", desc: "Rewrite, summarize, translate", color: "from-purple-50 to-violet-50 dark:from-purple-900/20 dark:to-violet-900/20 border-purple-200 dark:border-purple-800" },
             { icon: "📄", label: "PDF Editor", desc: "Annotate, draw, sign, extract", color: "from-red-50 to-orange-50 dark:from-red-900/20 dark:to-orange-900/20 border-red-200 dark:border-red-800" },
             { icon: "✏️", label: "Rich Editor", desc: "Word-level power, Docs simplicity", color: "from-blue-50 to-sky-50 dark:from-blue-900/20 dark:to-sky-900/20 border-blue-200 dark:border-blue-800" },
           ].map(f => (
-            <div key={f.label} className={cn("bg-gradient-to-br rounded-xl border p-3 flex items-start gap-2.5", f.color)}>
+            <div key={f.label} onClick={() => f.to && navigate(f.to)} role={f.to ? "button" : undefined} tabIndex={f.to ? 0 : undefined}
+              onKeyDown={(e) => { if (e.key === "Enter" && f.to) navigate(f.to); }}
+              className={cn(f.to && "cursor-pointer hover:shadow-md", "bg-gradient-to-br rounded-xl border p-3 flex items-start gap-2.5", f.color)}>
               <span className="text-xl">{f.icon}</span>
               <div>
                 <p className="text-sm font-semibold text-gray-900 dark:text-white">{f.label}</p>
