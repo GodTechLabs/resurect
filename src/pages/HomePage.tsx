@@ -266,7 +266,7 @@ export function HomePage() {
       {/* ── Header ── */}
       <header className="sticky top-0 z-30 bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 px-5 h-14 flex items-center justify-between shadow-sm">
         <div className="flex items-center gap-3">
-          <img src="/favicon.svg" alt="Resurect" className="h-8 w-8" />
+          <img src="/favicon-logo.webp" alt="Resurect" className="h-8 w-auto" />
           <span className="font-black text-xl text-gray-900 dark:text-white tracking-tight">Resurect</span>
           <span className="text-[9px] bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold uppercase tracking-wider">by GODTech</span>
         </div>
