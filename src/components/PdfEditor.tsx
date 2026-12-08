@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import { Upload, Download, Undo2, Redo2, Plus, RotateCw, ChevronLeft, ChevronRight, Trash2, FilePenLine, Loader2, ShieldCheck } from "lucide-react";
+import { Download, Undo2, Redo2, Plus, RotateCw, ChevronLeft, ChevronRight, Trash2, FilePenLine, Loader2, ShieldCheck } from "lucide-react";
 import { buildEditorPdf, openEditorPdf, paintPage, movePage, removePage, screenPoint, selectPageRange, MAX_EDITOR_PAGES, type EditorPage, type Edit, type TextRegion, type FormRegion } from "@/lib/pdf-editor";
 
 type Tool = "select" | "replace" | "text" | "highlight" | "draw" | "signature" | "cover" | "image" | "forms";

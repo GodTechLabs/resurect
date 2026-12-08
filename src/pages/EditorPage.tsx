@@ -6,8 +6,8 @@ import { RichTextEditor } from "@/components/RichTextEditor";
 import { PdfEditor } from "@/components/PdfEditor";
 import { cn } from "@/lib/utils";
 import {
-  ArrowLeft, FileText, FilePdf, Image, CheckCircle2, Cloud,
-  Loader2, Download, Share2, Edit3,
+  ArrowLeft, FileText, FileArchive, Image, CheckCircle2, Cloud,
+  Loader2, Download, Share2,
 } from "lucide-react";
 import { toast } from "sonner";
 import mammoth from "mammoth";
@@ -81,7 +81,7 @@ export function EditorPage() {
     </div>
   );
 
-  const typeIcon = { text: <FileText className="h-4 w-4 text-blue-500" />, pdf: <FilePdf className="h-4 w-4 text-red-500" />, image: <Image className="h-4 w-4 text-emerald-500" /> };
+  const typeIcon = { text: <FileText className="h-4 w-4 text-blue-500" />, pdf: <FileArchive className="h-4 w-4 text-red-500" />, image: <Image className="h-4 w-4 text-emerald-500" /> };
 
   return (
     <div className="flex flex-col h-screen bg-white dark:bg-gray-800">

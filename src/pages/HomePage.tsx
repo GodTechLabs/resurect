@@ -4,13 +4,13 @@ import { useAuth } from "@/hooks/useAuth";
 import { useDocuments } from "@/hooks/useDocuments";
 import { supabase } from "@/lib/supabase";
 import { cn } from "@/lib/utils";
-import { FileText, FilePdf, Image, Plus, Trash2, LogOut, FileUp, Loader2, Clock, FileType } from "lucide-react";
+import { FileText, FileArchive, Image, Plus, Trash2, LogOut, FileUp, Loader2, Clock, FileType } from "lucide-react";
 import { toast } from "sonner";
 import { formatDistanceToNow } from "date-fns";
 
 const typeIcon = {
   text: <FileText className="h-5 w-5 text-blue-500" />,
-  pdf: <FilePdf className="h-5 w-5 text-red-500" />,
+  pdf: <FileArchive className="h-5 w-5 text-red-500" />,
   image: <Image className="h-5 w-5 text-emerald-500" />,
 };
 
@@ -103,7 +103,7 @@ export function HomePage() {
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-10">
           {[
             { icon: <FileType className="h-5 w-5 text-blue-600" />, label: "Rich text editor", desc: "Microsoft Word-style writing with full formatting, tables, and styles." },
-            { icon: <FilePdf className="h-5 w-5 text-red-600" />, label: "PDF editor", desc: "Open, annotate, sign, fill forms, OCR scan, and export any PDF." },
+            { icon: <FileArchive className="h-5 w-5 text-red-600" />, label: "PDF editor", desc: "Open, annotate, sign, fill forms, OCR scan, and export any PDF." },
             { icon: <FileText className="h-5 w-5 text-emerald-600" />, label: "Real-time collab", desc: "Comments, version history, and shared editing coming soon." },
           ].map((c) => (
             <div key={c.label} className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4 flex items-start gap-3">
