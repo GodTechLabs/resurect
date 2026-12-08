@@ -6,17 +6,20 @@ import { RichTextEditor } from "@/components/RichTextEditor";
 import { PdfEditor } from "@/components/PdfEditor";
 import { cn } from "@/lib/utils";
 import {
-  ArrowLeft, FileText, FileArchive, Image, CheckCircle2, Cloud,
-  Loader2, Download, Share2, ChevronDown, Sparkles, Languages,
+  ArrowLeft, FileText, FileArchive, Image, CheckCircle2, Cloud, Loader2,
+  Download, Share2, ChevronDown, Sparkles, X, Wand2, Check, Copy,
 } from "lucide-react";
 import { toast } from "sonner";
 import mammoth from "mammoth";
+import {
+  htmlToText, getStats, getReadability, summarise, getKeywords, findIssues, autoClean,
+} from "@/lib/text-tools";
 
 type SaveState = "saved" | "saving" | "unsaved";
 
 async function exportAsPdf(el: HTMLElement, title: string) {
   const html2pdf = (await import("html2pdf.js")).default;
-  html2pdf().set({
+  await html2pdf().set({
     margin: [15, 15, 15, 15],
     filename: `${title || "document"}.pdf`,
     image: { type: "jpeg", quality: 0.98 },
@@ -35,36 +38,31 @@ export function EditorPage() {
   const [loadingFile, setLoadingFile] = useState(false);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
-  const [showAI, setShowAI] = useState(false);
-  const [aiPrompt, setAiPrompt] = useState("");
-  const [aiLoading, setAiLoading] = useState(false);
+  const [showInsights, setShowInsights] = useState(false);
+  const [liveHtml, setLiveHtml] = useState<string>("");
   const titleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const exportRef = useRef<HTMLDivElement>(null);
-  const aiRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (doc) {
-      setTitle(doc.title);
-      if (doc.storage_path && /\.(docx|doc)$/i.test(doc.storage_path) && !doc.content && !docxContent) {
-        void loadDocx(doc.storage_path);
-      }
-      if (doc.storage_path && doc.type === "pdf" && !pdfUrl) {
-        supabase.storage.from("resurect-files").createSignedUrl(doc.storage_path, 3600).then(({ data }) => {
-          if (data) setPdfUrl(data.signedUrl);
-        });
-      }
+    if (!doc) return;
+    setTitle(doc.title);
+    setLiveHtml((h) => h || doc.content || "");
+    if (doc.storage_path && /\.(docx|doc)$/i.test(doc.storage_path) && !doc.content && !docxContent) {
+      void loadDocx(doc.storage_path);
+    }
+    if (doc.storage_path && doc.type === "pdf" && !pdfUrl) {
+      void supabase.storage.from("resurect-files").createSignedUrl(doc.storage_path, 3600)
+        .then(({ data }) => { if (data) setPdfUrl(data.signedUrl); });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc]);
 
-  // Close dropdowns on outside click
   useEffect(() => {
-    function handleClick(e: MouseEvent) {
+    function onClick(e: MouseEvent) {
       if (exportRef.current && !exportRef.current.contains(e.target as Node)) setShowExport(false);
-      if (aiRef.current && !aiRef.current.contains(e.target as Node)) setShowAI(false);
     }
-    document.addEventListener("mousedown", handleClick);
-    return () => document.removeEventListener("mousedown", handleClick);
+    document.addEventListener("mousedown", onClick);
+    return () => document.removeEventListener("mousedown", onClick);
   }, []);
 
   async function loadDocx(path: string) {
@@ -72,11 +70,11 @@ export function EditorPage() {
     try {
       const { data, error } = await supabase.storage.from("resurect-files").download(path);
       if (error) throw error;
-      const arrayBuffer = await data.arrayBuffer();
-      const result = await mammoth.convertToHtml({ arrayBuffer });
+      const result = await mammoth.convertToHtml({ arrayBuffer: await data.arrayBuffer() });
       setDocxContent(result.value);
+      setLiveHtml(result.value);
     } catch {
-      toast.error("Could not convert DOCX file");
+      toast.error("Could not convert this Word file");
     } finally {
       setLoadingFile(false);
     }
@@ -91,10 +89,11 @@ export function EditorPage() {
         onSuccess: () => setSaveState("saved"),
         onError: () => setSaveState("unsaved"),
       });
-    }, 1000);
+    }, 900);
   }, [save]);
 
   const handleContentChange = useCallback((html: string, wordCount: number) => {
+    setLiveHtml(html);
     setSaveState("saving");
     save.mutate({ content: html, word_count: wordCount }, {
       onSuccess: () => setSaveState("saved"),
@@ -102,60 +101,102 @@ export function EditorPage() {
     });
   }, [save]);
 
-  async function handleAiAction(action: string) {
-    if (!doc?.content) return;
-    setAiLoading(true);
-    try {
-      // Strip HTML to plain text
-      const tmp = document.createElement("div");
-      tmp.innerHTML = doc.content;
-      const text = tmp.textContent ?? "";
-
-      if (!["summarize", "translate", "rewrite", "grammar", "custom"].includes(action)) return;
-      void text; // content ready for AI endpoint
-
-      // Use Supabase Edge Function or a simple fetch to AI
-      // For now we'll use a client-side approach with the OpenAI-compatible endpoint
-      toast.info("AI processing… (feature coming soon)");
-    } catch {
-      toast.error("AI request failed");
-    } finally {
-      setAiLoading(false);
-    }
-  }
+  /** Writes the flattened PDF back over the original in storage. */
+  const savePdfBytes = useCallback(async (bytes: Uint8Array) => {
+    if (!doc?.storage_path) throw new Error("No storage path for this document");
+    const { error } = await supabase.storage
+      .from("resurect-files")
+      .update(doc.storage_path, new Blob([bytes.slice() as unknown as BlobPart], { type: "application/pdf" }), {
+        contentType: "application/pdf", upsert: true,
+      });
+    if (error) throw error;
+    const { data } = await supabase.storage.from("resurect-files").createSignedUrl(doc.storage_path, 3600);
+    if (data) setPdfUrl(data.signedUrl);
+    save.mutate({ updated_at: new Date().toISOString() });
+  }, [doc?.storage_path, save]);
 
   function exportHtml() {
-    const blob = new Blob([doc?.content ?? ""], { type: "text/html" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = `${title || "document"}.html`;
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    const body = liveHtml || doc?.content || "";
+    const full = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${title}</title>
+<style>body{font-family:Georgia,serif;max-width:800px;margin:3rem auto;padding:0 1rem;line-height:1.7;color:#111}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px}
+blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style:italic}</style>
+</head><body>${body}</body></html>`;
+    download(full, `${title || "document"}.html`, "text/html");
   }
 
   function exportTxt() {
-    const el = document.querySelector(".ProseMirror");
-    const text = el?.textContent ?? doc?.content ?? "";
-    const blob = new Blob([text], { type: "text/plain" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = `${title || "document"}.txt`;
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    download(htmlToText(liveHtml || doc?.content || ""), `${title || "document"}.txt`, "text/plain");
   }
 
-  if (isLoading || loadingFile) return (
-    <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900">
-      <Loader2 className="h-6 w-6 animate-spin text-blue-500" />
-    </div>
-  );
+  function exportMarkdown() {
+    const el = document.createElement("div");
+    el.innerHTML = liveHtml || doc?.content || "";
+    let md = "";
+    el.childNodes.forEach((n) => {
+      const e = n as HTMLElement;
+      const t = (e.textContent ?? "").trim();
+      if (!t) return;
+      const tag = e.tagName?.toLowerCase();
+      if (tag === "h1") md += `# ${t}\n\n`;
+      else if (tag === "h2") md += `## ${t}\n\n`;
+      else if (tag === "h3") md += `### ${t}\n\n`;
+      else if (tag === "h4") md += `#### ${t}\n\n`;
+      else if (tag === "blockquote") md += `> ${t}\n\n`;
+      else if (tag === "ul" || tag === "ol") {
+        e.querySelectorAll("li").forEach((li, i) => {
+          md += `${tag === "ul" ? "-" : `${i + 1}.`} ${li.textContent?.trim()}\n`;
+        });
+        md += "\n";
+      } else if (tag === "hr") md += "---\n\n";
+      else md += `${t}\n\n`;
+    });
+    download(md.trim(), `${title || "document"}.md`, "text/markdown");
+  }
 
-  if (!doc) return (
-    <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900 text-gray-500 text-sm">
-      Document not found.
-      <button className="ml-2 text-blue-500 underline" onClick={() => navigate("/")}>Go home</button>
-    </div>
-  );
+  function download(text: string, filename: string, mime: string) {
+    const url = URL.createObjectURL(new Blob([text], { type: `${mime};charset=utf-8` }));
+    const a = document.createElement("a");
+    a.href = url; a.download = filename;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    toast.success(`Downloaded ${filename}`);
+  }
+
+  async function shareDoc() {
+    const url = window.location.href;
+    if (navigator.share) {
+      try { await navigator.share({ title: title || "Document", url }); return; } catch { /* cancelled */ }
+    }
+    await navigator.clipboard.writeText(url);
+    toast.success("Link copied — anyone signed in with access can open it");
+  }
+
+  function applyAutoClean() {
+    const { html, fixes } = autoClean(liveHtml);
+    if (!fixes) { toast.info("Nothing to clean up — the text is already tidy"); return; }
+    setLiveHtml(html);
+    save.mutate({ content: html }, {
+      onSuccess: () => { setSaveState("saved"); toast.success(`Fixed ${fixes} issue${fixes > 1 ? "s" : ""}`); },
+    });
+  }
+
+  if (isLoading || loadingFile) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900">
+        <Loader2 className="h-6 w-6 animate-spin text-blue-500" />
+      </div>
+    );
+  }
+
+  if (!doc) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900 text-gray-500 text-sm gap-2">
+        Document not found.
+        <button className="text-blue-500 underline" onClick={() => navigate("/")}>Go home</button>
+      </div>
+    );
+  }
 
   const typeIcon = {
     text: <FileText className="h-4 w-4 text-blue-500" />,
@@ -165,137 +206,224 @@ export function EditorPage() {
 
   return (
     <div className="flex flex-col h-screen bg-white dark:bg-gray-900">
-      {/* ═══ TOP BAR ═══ */}
       <header className="flex items-center gap-3 px-3 py-2 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shrink-0 z-30">
-        <button onClick={() => navigate("/")}
+        <button onClick={() => navigate("/")} title="Back to documents"
           className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
           <ArrowLeft className="h-4 w-4" />
         </button>
-
         <div className="shrink-0">{typeIcon[doc.type]}</div>
-
-        <input
-          type="text"
-          value={title}
-          onChange={(e) => handleTitleChange(e.target.value)}
+        <input type="text" value={title} onChange={(e) => handleTitleChange(e.target.value)}
           className="flex-1 bg-transparent text-sm font-medium text-gray-900 dark:text-white placeholder:text-gray-400 outline-none min-w-0 py-1"
-          placeholder="Untitled document"
-        />
+          placeholder="Untitled document" />
 
-        {/* Save state */}
-        <div className={cn(
-          "flex items-center gap-1 text-xs font-medium shrink-0 transition-colors",
-          saveState === "saved" ? "text-emerald-600 dark:text-emerald-400" :
-          saveState === "saving" ? "text-amber-500" : "text-gray-400"
-        )}>
+        <div className={cn("flex items-center gap-1 text-xs font-medium shrink-0",
+          saveState === "saved" ? "text-emerald-600 dark:text-emerald-400"
+            : saveState === "saving" ? "text-amber-500" : "text-gray-400")}>
           {saveState === "saving" ? <Cloud className="h-3.5 w-3.5 animate-pulse" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
           <span className="hidden sm:inline">{saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving…" : "Unsaved"}</span>
         </div>
 
         <div className="flex items-center gap-2 ml-1">
-          {/* AI Assistant */}
           {doc.type === "text" && (
-            <div className="relative" ref={aiRef}>
-              <button onClick={() => setShowAI(v => !v)}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-purple-600 dark:text-purple-400 hover:bg-purple-50 dark:hover:bg-purple-900/30 rounded-lg transition-colors border border-purple-200 dark:border-purple-700">
-                <Sparkles className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">AI</span>
-              </button>
-              {showAI && (
-                <div className="absolute right-0 top-9 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl p-3 w-64">
-                  <p className="text-xs font-bold text-gray-700 dark:text-gray-300 mb-2.5 flex items-center gap-1.5">
-                    <Sparkles className="h-3.5 w-3.5 text-purple-500" /> AI Writing Assistant
-                  </p>
-                  <div className="space-y-1.5">
-                    {[
-                      { label: "✨ Summarize", action: "summarize" },
-                      { label: "✏️ Rewrite (cleaner)", action: "rewrite" },
-                      { label: "✅ Fix grammar", action: "grammar" },
-                    ].map(a => (
-                      <button key={a.action} disabled={aiLoading} onClick={() => void handleAiAction(a.action)}
-                        className="w-full text-left px-3 py-2 text-xs rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 transition-colors disabled:opacity-50">
-                        {a.label}
-                      </button>
-                    ))}
-                    <div className="pt-1.5 border-t border-gray-100 dark:border-gray-700">
-                      <div className="flex items-center gap-1.5 mb-1">
-                        <Languages className="h-3.5 w-3.5 text-blue-500" />
-                        <span className="text-xs text-gray-500">Translate to:</span>
-                      </div>
-                      <div className="flex gap-1">
-                        <input value={aiPrompt} onChange={e => setAiPrompt(e.target.value)} placeholder="Language…"
-                          className="flex-1 text-xs px-2 py-1.5 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none focus:border-blue-400" />
-                        <button disabled={aiLoading} onClick={() => void handleAiAction("translate")}
-                          className="px-2.5 py-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50 transition-colors">
-                          Go
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+            <button onClick={() => setShowInsights((v) => !v)}
+              className={cn("flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors",
+                showInsights
+                  ? "bg-purple-600 border-purple-600 text-white"
+                  : "text-purple-600 dark:text-purple-400 border-purple-200 dark:border-purple-700 hover:bg-purple-50 dark:hover:bg-purple-900/30")}>
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Insights</span>
+            </button>
           )}
 
-          {/* Export */}
           <div className="relative" ref={exportRef}>
-            <button onClick={() => setShowExport(v => !v)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors border border-gray-200 dark:border-gray-700">
+            <button onClick={() => setShowExport((v) => !v)}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg border border-gray-200 dark:border-gray-700 transition-colors">
               <Download className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Export</span>
               <ChevronDown className="h-3 w-3" />
             </button>
             {showExport && (
-              <div className="absolute right-0 top-9 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl py-1.5 min-w-[170px]">
-                {doc.type === "text" && (
-                  <>
-                    <button type="button" onClick={async () => {
-                      setShowExport(false);
-                      const el = document.querySelector(".ProseMirror") as HTMLElement | null;
-                      if (el) await exportAsPdf(el, title);
-                    }} className="w-full text-left px-4 py-2.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-2.5 transition-colors">
-                      📄 Export as PDF
+              <div className="absolute right-0 top-9 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl py-1.5 min-w-[180px]">
+                {doc.type === "text" ? (
+                  [
+                    { label: "📄  PDF", fn: async () => { const el = document.querySelector(".ProseMirror") as HTMLElement | null; if (el) await exportAsPdf(el, title); } },
+                    { label: "🌐  HTML", fn: exportHtml },
+                    { label: "📝  Plain text", fn: exportTxt },
+                    { label: "⌨️  Markdown", fn: exportMarkdown },
+                  ].map((o) => (
+                    <button key={o.label} type="button" onClick={() => { setShowExport(false); void o.fn(); }}
+                      className="w-full text-left px-4 py-2.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
+                      {o.label}
                     </button>
-                    <button type="button" onClick={() => { setShowExport(false); exportHtml(); }}
-                      className="w-full text-left px-4 py-2.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-2.5 transition-colors">
-                      🌐 Export as HTML
-                    </button>
-                    <button type="button" onClick={() => { setShowExport(false); exportTxt(); }}
-                      className="w-full text-left px-4 py-2.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-2.5 transition-colors">
-                      📝 Export as TXT
-                    </button>
-                  </>
-                )}
-                {doc.type === "pdf" && (
-                  <p className="px-4 py-3 text-xs text-gray-400">Use the PDF toolbar to export.</p>
+                  ))
+                ) : (
+                  <p className="px-4 py-3 text-xs text-gray-400 leading-snug">Use Download in the PDF toolbar — it includes your edits.</p>
                 )}
               </div>
             )}
           </div>
 
-          {/* Share */}
-          <button className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors">
+          <button onClick={() => void shareDoc()}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors">
             <Share2 className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Share</span>
           </button>
         </div>
       </header>
 
-      {/* ═══ EDITOR BODY ═══ */}
-      <div className="flex-1 overflow-hidden">
-        {doc.type === "pdf" ? (
-          <PdfEditor storageUrl={pdfUrl} />
-        ) : doc.type === "image" ? (
-          <ImageViewer storagePath={doc.storage_path} />
-        ) : (
-          <RichTextEditor
-            content={docxContent ?? doc.content}
-            onChange={handleContentChange}
-            onExportPdf={(el) => void exportAsPdf(el, title)}
-          />
+      <div className="flex-1 flex overflow-hidden">
+        <div className="flex-1 overflow-hidden">
+          {doc.type === "pdf" ? (
+            <PdfEditor storageUrl={pdfUrl} fileName={title || "document"} onSaveBytes={savePdfBytes} />
+          ) : doc.type === "image" ? (
+            <ImageViewer storagePath={doc.storage_path} />
+          ) : (
+            <RichTextEditor
+              content={docxContent ?? doc.content}
+              onChange={handleContentChange}
+              onExportPdf={(el) => void exportAsPdf(el, title)}
+            />
+          )}
+        </div>
+
+        {showInsights && doc.type === "text" && (
+          <InsightsPanel html={liveHtml} onClose={() => setShowInsights(false)} onAutoClean={applyAutoClean} />
         )}
       </div>
     </div>
+  );
+}
+
+/* ───────────────────────── Insights panel ───────────────────────── */
+
+function InsightsPanel({ html, onClose, onAutoClean }: { html: string; onClose: () => void; onAutoClean: () => void }) {
+  const [tab, setTab] = useState<"overview" | "summary" | "issues">("overview");
+  const text = htmlToText(html);
+  const stats = getStats(text);
+  const read = getReadability(text);
+  const issues = findIssues(text);
+  const keywords = getKeywords(text);
+  const summary = summarise(text);
+
+  const sevColor = { high: "text-red-500 bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800",
+    medium: "text-amber-600 bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800",
+    low: "text-blue-600 bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800" };
+
+  const scoreColor = read.flesch >= 60 ? "text-emerald-500" : read.flesch >= 40 ? "text-amber-500" : "text-red-500";
+
+  return (
+    <aside className="w-80 shrink-0 border-l border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 flex flex-col overflow-hidden">
+      <div className="flex items-center justify-between px-3 py-2.5 border-b border-gray-200 dark:border-gray-700 shrink-0">
+        <span className="text-xs font-bold text-gray-700 dark:text-gray-200 flex items-center gap-1.5">
+          <Sparkles className="h-3.5 w-3.5 text-purple-500" /> Document insights
+        </span>
+        <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><X className="h-4 w-4" /></button>
+      </div>
+
+      <div className="flex border-b border-gray-200 dark:border-gray-700 shrink-0">
+        {([["overview", "Overview"], ["summary", "Summary"], ["issues", `Issues${issues.length ? ` (${issues.length})` : ""}`]] as const).map(([id, label]) => (
+          <button key={id} onClick={() => setTab(id)}
+            className={cn("flex-1 py-2 text-[11px] font-medium transition-colors",
+              tab === id ? "text-purple-600 border-b-2 border-purple-600" : "text-gray-500 hover:text-gray-700 dark:hover:text-gray-300")}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3 space-y-4">
+        {!text.trim() && <p className="text-xs text-gray-400 text-center py-10">Start writing and this panel fills in.</p>}
+
+        {tab === "overview" && text.trim() && (
+          <>
+            <div className="rounded-xl border border-gray-200 dark:border-gray-700 p-3">
+              <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-2">Readability</p>
+              <div className="flex items-baseline gap-2">
+                <span className={cn("text-3xl font-black", scoreColor)}>{read.flesch}</span>
+                <span className="text-xs text-gray-400">/ 100</span>
+              </div>
+              <p className="text-xs text-gray-600 dark:text-gray-400 mt-1">{read.label}</p>
+              <p className="text-[11px] text-gray-400 mt-1">Reading level: grade {read.grade}</p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                ["Words", stats.words], ["Characters", stats.characters],
+                ["Sentences", stats.sentences], ["Paragraphs", stats.paragraphs],
+                ["Avg words/sentence", stats.avgWordsPerSentence], ["Longest sentence", `${stats.longestSentence} w`],
+                ["Reading time", `${stats.readingMinutes} min`], ["Read aloud", `${stats.speakingMinutes} min`],
+              ].map(([label, value]) => (
+                <div key={label as string} className="rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-2">
+                  <p className="text-sm font-bold text-gray-900 dark:text-white">{value}</p>
+                  <p className="text-[10px] text-gray-400 leading-tight">{label}</p>
+                </div>
+              ))}
+            </div>
+
+            {keywords.length > 0 && (
+              <div>
+                <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-2">Key terms</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {keywords.map((k) => (
+                    <span key={k.word} className="text-[11px] px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300">
+                      {k.word} <span className="text-gray-400">×{k.count}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === "summary" && text.trim() && (
+          <>
+            <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">
+              Key sentences ({summary.length})
+            </p>
+            {summary.length ? (
+              <>
+                <ul className="space-y-2">
+                  {summary.map((s, i) => (
+                    <li key={i} className="text-xs leading-relaxed text-gray-700 dark:text-gray-300 border-l-2 border-purple-400 pl-2.5">{s}</li>
+                  ))}
+                </ul>
+                <button onClick={() => { void navigator.clipboard.writeText(summary.join(" ")); toast.success("Summary copied"); }}
+                  className="w-full flex items-center justify-center gap-1.5 py-2 text-xs font-medium border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
+                  <Copy className="h-3.5 w-3.5" /> Copy summary
+                </button>
+              </>
+            ) : <p className="text-xs text-gray-400">Not enough text to summarise yet.</p>}
+          </>
+        )}
+
+        {tab === "issues" && text.trim() && (
+          <>
+            {issues.length === 0 ? (
+              <div className="text-center py-10">
+                <Check className="h-8 w-8 text-emerald-500 mx-auto mb-2" />
+                <p className="text-sm font-medium text-gray-700 dark:text-gray-300">Nothing flagged</p>
+                <p className="text-xs text-gray-400 mt-1">The writing reads clean.</p>
+              </div>
+            ) : (
+              <>
+                {issues.map((it, i) => (
+                  <div key={i} className={cn("rounded-lg border px-3 py-2.5", sevColor[it.severity])}>
+                    <p className="text-xs font-semibold">{it.message}</p>
+                    <p className="text-[11px] opacity-80 mt-0.5 leading-snug">{it.detail}</p>
+                  </div>
+                ))}
+                <button onClick={onAutoClean}
+                  className="w-full flex items-center justify-center gap-1.5 py-2.5 text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white rounded-lg transition-colors">
+                  <Wand2 className="h-3.5 w-3.5" /> Auto-fix what's safe
+                </button>
+                <p className="text-[10px] text-gray-400 text-center leading-snug">
+                  Fixes doubled words, double spaces and spacing before punctuation. Style notes are left for you to judge.
+                </p>
+              </>
+            )}
+          </>
+        )}
+      </div>
+    </aside>
   );
 }
 
@@ -303,14 +431,13 @@ function ImageViewer({ storagePath }: { storagePath: string | null }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     if (!storagePath) return;
-    supabase.storage.from("resurect-files").createSignedUrl(storagePath, 3600).then(({ data }) => {
-      if (data) setUrl(data.signedUrl);
-    });
+    void supabase.storage.from("resurect-files").createSignedUrl(storagePath, 3600)
+      .then(({ data }) => { if (data) setUrl(data.signedUrl); });
   }, [storagePath]);
   if (!url) return <div className="flex h-full items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-blue-500" /></div>;
   return (
-    <div className="flex-1 overflow-auto bg-gray-100 dark:bg-gray-900 p-8 flex justify-center">
-      <img src={url} alt="Document" className="max-w-4xl w-full shadow-xl rounded-lg" />
+    <div className="h-full overflow-auto bg-gray-100 dark:bg-gray-900 p-8 flex justify-center">
+      <img src={url} alt="Document" className="max-w-4xl w-full h-fit shadow-xl rounded-lg" />
     </div>
   );
 }
