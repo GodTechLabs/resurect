@@ -33,6 +33,23 @@ body { margin: 0; }
 .ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div { text-decoration: line-through; opacity: 0.55; }
 /* Table selected */
 .ProseMirror .selectedCell { background: #eff6ff; }
+/* Page break marker */
+.ProseMirror [data-page-break] {
+  position: relative; height: 0; margin: 1.5rem 0; border-top: 2px dashed #cbd5e1;
+}
+.ProseMirror [data-page-break]::after {
+  content: "Page break"; position: absolute; right: 0; top: -0.7em;
+  background: #fff; padding: 0 .5em; font-size: 10px; color: #94a3b8; letter-spacing: .05em;
+}
+/* Formatting marks (Word's ¶ toggle) */
+.show-marks .ProseMirror p:not([data-page-break])::after {
+  content: "¶"; color: #cbd5e1; margin-left: 2px; font-size: .85em;
+}
+.show-marks .ProseMirror li::marker { color: #94a3b8; }
+.show-marks .ProseMirror h1::after, .show-marks .ProseMirror h2::after,
+.show-marks .ProseMirror h3::after, .show-marks .ProseMirror h4::after {
+  content: "¶"; color: #cbd5e1; margin-left: 4px; font-size: .5em; vertical-align: super;
+}
 /* Scrollbar */
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-track { background: transparent; }

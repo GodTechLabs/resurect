@@ -26,8 +26,15 @@ import {
   Table as TableIcon, Image as ImageIcon, Link as LinkIcon, Strikethrough,
   Highlighter, Subscript as SubIcon, Superscript as SupIcon, CheckSquare,
   Indent, Outdent, RemoveFormatting, Search, X, ChevronDown, Printer,
-  ZoomIn, ZoomOut, Paintbrush2,
+  ZoomIn, ZoomOut, Paintbrush2, CaseSensitive, FileStack, Mic, MicOff,
+  ListTree, SeparatorHorizontal, Pilcrow, Settings2,
 } from "lucide-react";
+import {
+  PAGE_SIZES, MARGIN_PRESETS, DEFAULT_SETUP, pageBox, readOutline, buildTocHtml,
+  changeCase, speechSupported, startDictation, DICTATION_LANGS,
+  type PageSetup, type OutlineItem, type CaseMode,
+} from "@/lib/doc-tools";
+import { toast } from "sonner";
 
 interface Props {
   content: string;
@@ -106,8 +113,20 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
   const [replaceVal, setReplaceVal] = useState("");
   const [pageColor, setPageColor] = useState("#ffffff");
   const [wordWrap, setWordWrap] = useState(true);
+  const [setup, setSetup] = useState<PageSetup>(DEFAULT_SETUP);
+  const [header, setHeader] = useState("");
+  const [footer, setFooter] = useState("");
+  const [showHF, setShowHF] = useState(false);
+  const [showMarks, setShowMarks] = useState(false);
+  const [showOutline, setShowOutline] = useState(false);
+  const [outline, setOutline] = useState<OutlineItem[]>([]);
+  const [dictating, setDictating] = useState(false);
+  const [dictLang, setDictLang] = useState("en-US");
+  const stopDictation = useRef<(() => void) | null>(null);
   // dropdown open states
-  const [openDrop, setOpenDrop] = useState<"style" | "font" | "size" | "line" | "zoom" | "highlight" | "page" | null>(null);
+  const [openDrop, setOpenDrop] = useState<
+    "style" | "font" | "size" | "line" | "zoom" | "highlight" | "page" | "case" | "setup" | "insert" | "dict" | null
+  >(null);
 
   const editor = useEditor({
     extensions: [
@@ -232,9 +251,97 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
     if (!el) return;
     const w = window.open("", "_blank");
     if (!w) return;
-    w.document.write(`<!DOCTYPE html><html><head><style>body{font-family:Georgia,serif;font-size:12pt;margin:2cm;line-height:1.6;color:#000}h1{font-size:2em;margin-bottom:.5em}h2{font-size:1.5em}h3{font-size:1.25em}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:4px 8px}blockquote{border-left:3px solid #ccc;padding-left:1em;color:#555;font-style:italic}pre{background:#f5f5f5;padding:.5em;border-radius:4px}@media print{body{margin:0}}</style></head><body>${el.innerHTML}</body></html>`);
-    w.document.close(); w.focus(); w.print(); w.close();
+    const box = pageBox(setup);
+    const sizeName = setup.size === "a4" ? "A4" : setup.size === "legal" ? "legal" : setup.size === "a5" ? "A5" : "letter";
+    const mm = (px: number) => `${(px / 96 * 25.4).toFixed(1)}mm`;
+    const runner = (content: string, pos: "top" | "bottom") =>
+      content
+        ? `<div style="position:fixed;${pos}:6mm;left:0;right:0;font-size:9pt;color:#555;display:flex;justify-content:space-between">
+             <span>${content.replace(/\{page\}/g, "")}</span></div>`
+        : "";
+    w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+@page { size: ${sizeName} ${setup.orientation}; margin: ${mm(box.margin.top)} ${mm(box.margin.right)} ${mm(box.margin.bottom)} ${mm(box.margin.left)}; }
+body{font-family:Georgia,serif;font-size:12pt;line-height:${lineSpacing};color:#000;margin:0}
+h1{font-size:2em;margin:.6em 0 .3em}h2{font-size:1.5em;margin:.6em 0 .3em}h3{font-size:1.25em}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:4px 8px}
+blockquote{border-left:3px solid #ccc;padding-left:1em;color:#555;font-style:italic}
+pre{background:#f5f5f5;padding:.5em;border-radius:4px;white-space:pre-wrap}
+img{max-width:100%}[data-page-break]{page-break-after:always;height:0;margin:0}
+</style></head><body>${runner(header, "top")}${runner(footer, "bottom")}${el.innerHTML}</body></html>`);
+    w.document.close();
+    w.focus();
+    w.print();
+    w.close();
   }
+
+  /* ── outline ── */
+  const refreshOutline = useCallback(() => {
+    setOutline(readOutline(editorRef.current?.querySelector(".ProseMirror") as HTMLElement | null));
+  }, []);
+
+  useEffect(() => {
+    if (!showOutline) return;
+    refreshOutline();
+    const t = setInterval(refreshOutline, 1500);
+    return () => clearInterval(t);
+  }, [showOutline, refreshOutline]);
+
+  function jumpTo(item: OutlineItem) {
+    const root = editorRef.current?.querySelector(".ProseMirror");
+    const el = root?.querySelector(`[data-outline-id="${item.id}"]`);
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  /* ── insert ── */
+  function insertToc() {
+    const items = readOutline(editorRef.current?.querySelector(".ProseMirror") as HTMLElement | null);
+    if (!items.length) { toast.info("Add some headings first — the contents list is built from them."); return; }
+    editor?.chain().focus().insertContent(buildTocHtml(items)).run();
+    toast.success(`Inserted ${items.length} entries`);
+  }
+
+  function insertPageBreak() {
+    editor?.chain().focus()
+      .insertContent('<p style="page-break-after:always" data-page-break="1">&nbsp;</p>')
+      .run();
+  }
+
+  /* ── change case ── */
+  function applyCase(mode: CaseMode) {
+    closeAll();
+    if (!editor) return;
+    const { from, to, empty } = editor.state.selection;
+    if (empty) { toast.info("Select some text first"); return; }
+    const text = editor.state.doc.textBetween(from, to, " ");
+    editor.chain().focus().insertContentAt({ from, to }, changeCase(text, mode)).run();
+  }
+
+  /* ── dictation ── */
+  function toggleDictation() {
+    closeAll();
+    if (dictating) {
+      stopDictation.current?.();
+      stopDictation.current = null;
+      setDictating(false);
+      return;
+    }
+    if (!speechSupported()) {
+      toast.error("Dictation needs Chrome, Edge or Safari.");
+      return;
+    }
+    const stop = startDictation(
+      dictLang,
+      (text) => editor?.chain().focus().insertContent(`${text} `).run(),
+      (msg) => { toast.error(msg); setDictating(false); stopDictation.current = null; },
+      () => { setDictating(false); stopDictation.current = null; }
+    );
+    if (!stop) { toast.error("Could not start dictation."); return; }
+    stopDictation.current = stop;
+    setDictating(true);
+    toast.success("Listening — speak and it types for you.");
+  }
+
+  useEffect(() => () => stopDictation.current?.(), []);
 
   function doFind(dir: "next" | "prev" = "next") {
     if (!findVal) return;
@@ -397,6 +504,114 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
           <RemoveFormatting className="h-3.5 w-3.5" />
         </TB>
 
+        {/* Change case */}
+        <div className="relative" onClick={e => e.stopPropagation()}>
+          <TB title="Change case" onClick={() => drop("case")}><CaseSensitive className="h-3.5 w-3.5" /></TB>
+          {openDrop === "case" && (
+            <div className="absolute top-8 left-0 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl py-1.5 min-w-[180px]">
+              {([["sentence", "Sentence case"], ["lower", "lowercase"], ["upper", "UPPERCASE"], ["title", "Title Case"], ["toggle", "tOGGLE cASE"]] as const).map(([m, l]) => (
+                <button key={m} type="button" onClick={() => applyCase(m)}
+                  className="w-full text-left px-4 py-2 text-sm hover:bg-blue-50 dark:hover:bg-blue-900/30">{l}</button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Insert menu */}
+        <div className="relative" onClick={e => e.stopPropagation()}>
+          <TB title="Insert" onClick={() => drop("insert")}><FileStack className="h-3.5 w-3.5" /></TB>
+          {openDrop === "insert" && (
+            <div className="absolute top-8 left-0 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl py-1.5 min-w-[210px]">
+              {[
+                { icon: <ListTree className="h-3.5 w-3.5" />, label: "Table of contents", fn: insertToc },
+                { icon: <SeparatorHorizontal className="h-3.5 w-3.5" />, label: "Page break", fn: insertPageBreak },
+                { icon: <TableIcon className="h-3.5 w-3.5" />, label: "Table", fn: addTable },
+                { icon: <ImageIcon className="h-3.5 w-3.5" />, label: "Image", fn: addImage },
+                { icon: <LinkIcon className="h-3.5 w-3.5" />, label: "Link", fn: addLink },
+              ].map(it => (
+                <button key={it.label} type="button" onClick={() => { closeAll(); it.fn(); }}
+                  className="w-full text-left px-4 py-2 text-sm hover:bg-blue-50 dark:hover:bg-blue-900/30 flex items-center gap-2.5">
+                  <span className="text-blue-500">{it.icon}</span>{it.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Dictation */}
+        <div className="relative" onClick={e => e.stopPropagation()}>
+          <TB title={dictating ? "Stop dictation" : "Dictate"} active={dictating} onClick={toggleDictation}
+            cls={dictating ? "text-red-500 animate-pulse" : ""}>
+            {dictating ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+          </TB>
+        </div>
+        <button type="button" title="Dictation language" onClick={e => { e.stopPropagation(); drop("dict"); }}
+          className="h-7 px-1 text-[10px] text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700 rounded">
+          {dictLang.split("-")[0].toUpperCase()}
+        </button>
+        {openDrop === "dict" && (
+          <div className="absolute top-12 left-80 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl py-1.5 min-w-[160px]" onClick={e => e.stopPropagation()}>
+            {DICTATION_LANGS.map(l => (
+              <button key={l.code} type="button" onClick={() => { setDictLang(l.code); closeAll(); }}
+                className={cn("w-full text-left px-4 py-1.5 text-sm hover:bg-gray-100 dark:hover:bg-gray-700", dictLang === l.code && "text-blue-600 font-semibold")}>
+                {l.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <Div />
+
+        {/* Page setup */}
+        <div className="relative" onClick={e => e.stopPropagation()}>
+          <TB title="Page setup" onClick={() => drop("setup")}><Settings2 className="h-3.5 w-3.5" /></TB>
+          {openDrop === "setup" && (
+            <div className="absolute top-8 left-0 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl p-3 w-60 space-y-3">
+              <div>
+                <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">Paper size</p>
+                <select value={setup.size} onChange={e => setSetup({ ...setup, size: e.target.value })}
+                  className="w-full text-xs px-2 py-1.5 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none">
+                  {Object.entries(PAGE_SIZES).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+                </select>
+              </div>
+              <div>
+                <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">Orientation</p>
+                <div className="flex gap-1.5">
+                  {(["portrait", "landscape"] as const).map(o => (
+                    <button key={o} type="button" onClick={() => setSetup({ ...setup, orientation: o })}
+                      className={cn("flex-1 py-1.5 text-xs rounded-lg border capitalize transition-colors",
+                        setup.orientation === o ? "bg-blue-50 border-blue-300 text-blue-700" : "border-gray-200 dark:border-gray-600 text-gray-500")}>
+                      {o}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">Margins</p>
+                <select value={setup.margin} onChange={e => setSetup({ ...setup, margin: e.target.value })}
+                  className="w-full text-xs px-2 py-1.5 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none">
+                  {Object.entries(MARGIN_PRESETS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+                </select>
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer pt-1 border-t border-gray-100 dark:border-gray-700">
+                <input type="checkbox" checked={showHF} onChange={e => setShowHF(e.target.checked)} className="rounded" />
+                <span className="text-xs text-gray-700 dark:text-gray-300">Header &amp; footer</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={showMarks} onChange={e => setShowMarks(e.target.checked)} className="rounded" />
+                <span className="text-xs text-gray-700 dark:text-gray-300">Show formatting marks</span>
+              </label>
+            </div>
+          )}
+        </div>
+
+        <TB title="Document outline" active={showOutline} onClick={e => { e.stopPropagation(); setShowOutline(v => !v); }}>
+          <ListTree className="h-3.5 w-3.5" />
+        </TB>
+        <TB title="Formatting marks" active={showMarks} onClick={e => { e.stopPropagation(); setShowMarks(v => !v); }}>
+          <Pilcrow className="h-3.5 w-3.5" />
+        </TB>
+
         {/* Page options */}
         <div className="relative ml-1" onClick={e => e.stopPropagation()}>
           <button type="button" title="Page options" onClick={() => drop("page")}
@@ -511,12 +726,55 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
       )}
 
       {/* ═══ PAGE AREA ═══ */}
-      <div ref={editorRef} className="flex-1 overflow-auto bg-gray-100 dark:bg-gray-950 py-10 px-4" onClick={closeAll}>
-        <div className="transition-all duration-150 mx-auto" style={{ width: zoom === 100 ? "816px" : `${zoom / 100 * 816}px`, maxWidth: "95vw", minWidth: "320px" }}>
-          <div className="shadow-lg rounded-sm border border-gray-200 dark:border-gray-700 px-16 py-14 min-h-[1056px]"
-            style={{ background: pageColor, whiteSpace: wordWrap ? "normal" : "nowrap" }}>
-            <div className="select-text">
-              <EditorContent editor={editor} />
+      <div className="flex-1 flex overflow-hidden">
+        {showOutline && (
+          <aside className="w-56 shrink-0 border-r border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 overflow-y-auto">
+            <div className="flex items-center justify-between px-3 py-2 border-b border-gray-200 dark:border-gray-700 sticky top-0 bg-white dark:bg-gray-800">
+              <span className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">Outline</span>
+              <button onClick={() => setShowOutline(false)} className="text-gray-400 hover:text-gray-600"><X className="h-3.5 w-3.5" /></button>
+            </div>
+            {outline.length === 0 ? (
+              <p className="text-[11px] text-gray-400 p-3 leading-snug">
+                Headings you add show up here. Use the styles menu to make one.
+              </p>
+            ) : (
+              <div className="py-1">
+                {outline.map(h => (
+                  <button key={h.id} onClick={() => jumpTo(h)}
+                    className="w-full text-left px-3 py-1.5 text-[11px] text-gray-600 dark:text-gray-300 hover:bg-blue-50 dark:hover:bg-blue-900/30 truncate transition-colors"
+                    style={{ paddingLeft: 12 + (h.level - 1) * 11, fontWeight: h.level <= 2 ? 600 : 400 }}>
+                    {h.text}
+                  </button>
+                ))}
+              </div>
+            )}
+          </aside>
+        )}
+
+        <div ref={editorRef} className={cn("flex-1 overflow-auto bg-gray-100 dark:bg-gray-950 py-10 px-4", showMarks && "show-marks")} onClick={closeAll}>
+          <div className="transition-all duration-150 mx-auto"
+            style={{ width: `${(zoom / 100) * pageBox(setup).w}px`, maxWidth: "95vw", minWidth: "320px" }}>
+            <div className="shadow-lg rounded-sm border border-gray-200 dark:border-gray-700 flex flex-col"
+              style={{
+                background: pageColor,
+                whiteSpace: wordWrap ? "normal" : "nowrap",
+                minHeight: `${(zoom / 100) * pageBox(setup).h}px`,
+                paddingTop: (zoom / 100) * pageBox(setup).margin.top,
+                paddingRight: (zoom / 100) * pageBox(setup).margin.right,
+                paddingBottom: (zoom / 100) * pageBox(setup).margin.bottom,
+                paddingLeft: (zoom / 100) * pageBox(setup).margin.left,
+              }}>
+              {showHF && (
+                <input value={header} onChange={e => setHeader(e.target.value)} placeholder="Header…"
+                  className="w-full mb-6 pb-1.5 border-b border-dashed border-gray-300 dark:border-gray-600 bg-transparent text-xs text-gray-500 outline-none placeholder:text-gray-300" />
+              )}
+              <div className="select-text flex-1">
+                <EditorContent editor={editor} />
+              </div>
+              {showHF && (
+                <input value={footer} onChange={e => setFooter(e.target.value)} placeholder="Footer…"
+                  className="w-full mt-6 pt-1.5 border-t border-dashed border-gray-300 dark:border-gray-600 bg-transparent text-xs text-gray-500 outline-none placeholder:text-gray-300" />
+              )}
             </div>
           </div>
         </div>
