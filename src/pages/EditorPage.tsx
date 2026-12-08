@@ -7,7 +7,7 @@ import { PdfEditor } from "@/components/PdfEditor";
 import { cn } from "@/lib/utils";
 import {
   ArrowLeft, FileText, FileArchive, Image, CheckCircle2, Cloud,
-  Loader2, Download, Share2, ChevronDown,
+  Loader2, Download, Share2, ChevronDown, Sparkles, Languages,
 } from "lucide-react";
 import { toast } from "sonner";
 import mammoth from "mammoth";
@@ -35,7 +35,12 @@ export function EditorPage() {
   const [loadingFile, setLoadingFile] = useState(false);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
+  const [showAI, setShowAI] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiLoading, setAiLoading] = useState(false);
   const titleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportRef = useRef<HTMLDivElement>(null);
+  const aiRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (doc) {
@@ -49,7 +54,18 @@ export function EditorPage() {
         });
       }
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc]);
+
+  // Close dropdowns on outside click
+  useEffect(() => {
+    function handleClick(e: MouseEvent) {
+      if (exportRef.current && !exportRef.current.contains(e.target as Node)) setShowExport(false);
+      if (aiRef.current && !aiRef.current.contains(e.target as Node)) setShowAI(false);
+    }
+    document.addEventListener("mousedown", handleClick);
+    return () => document.removeEventListener("mousedown", handleClick);
+  }, []);
 
   async function loadDocx(path: string) {
     setLoadingFile(true);
@@ -59,7 +75,7 @@ export function EditorPage() {
       const arrayBuffer = await data.arrayBuffer();
       const result = await mammoth.convertToHtml({ arrayBuffer });
       setDocxContent(result.value);
-    } catch (err) {
+    } catch {
       toast.error("Could not convert DOCX file");
     } finally {
       setLoadingFile(false);
@@ -86,6 +102,48 @@ export function EditorPage() {
     });
   }, [save]);
 
+  async function handleAiAction(action: string) {
+    if (!doc?.content) return;
+    setAiLoading(true);
+    try {
+      // Strip HTML to plain text
+      const tmp = document.createElement("div");
+      tmp.innerHTML = doc.content;
+      const text = tmp.textContent ?? "";
+
+      if (!["summarize", "translate", "rewrite", "grammar", "custom"].includes(action)) return;
+      void text; // content ready for AI endpoint
+
+      // Use Supabase Edge Function or a simple fetch to AI
+      // For now we'll use a client-side approach with the OpenAI-compatible endpoint
+      toast.info("AI processing… (feature coming soon)");
+    } catch {
+      toast.error("AI request failed");
+    } finally {
+      setAiLoading(false);
+    }
+  }
+
+  function exportHtml() {
+    const blob = new Blob([doc?.content ?? ""], { type: "text/html" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${title || "document"}.html`;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  function exportTxt() {
+    const el = document.querySelector(".ProseMirror");
+    const text = el?.textContent ?? doc?.content ?? "";
+    const blob = new Blob([text], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${title || "document"}.txt`;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
   if (isLoading || loadingFile) return (
     <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900">
       <Loader2 className="h-6 w-6 animate-spin text-blue-500" />
@@ -93,95 +151,147 @@ export function EditorPage() {
   );
 
   if (!doc) return (
-    <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900 text-gray-500">
-      Document not found. <button className="ml-2 text-blue-500 underline" onClick={() => navigate("/")}>Go home</button>
+    <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900 text-gray-500 text-sm">
+      Document not found.
+      <button className="ml-2 text-blue-500 underline" onClick={() => navigate("/")}>Go home</button>
     </div>
   );
 
-  const typeIcon = { text: <FileText className="h-4 w-4 text-blue-500" />, pdf: <FileArchive className="h-4 w-4 text-red-500" />, image: <Image className="h-4 w-4 text-emerald-500" /> };
+  const typeIcon = {
+    text: <FileText className="h-4 w-4 text-blue-500" />,
+    pdf: <FileArchive className="h-4 w-4 text-red-500" />,
+    image: <Image className="h-4 w-4 text-green-500" />,
+  };
 
   return (
-    <div className="flex flex-col h-screen bg-white dark:bg-gray-800">
-      {/* Top bar */}
-      <header className="flex items-center gap-3 px-4 py-2.5 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shrink-0 z-20">
-        <button onClick={() => navigate("/")} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-1 rounded transition-colors">
+    <div className="flex flex-col h-screen bg-white dark:bg-gray-900">
+      {/* ═══ TOP BAR ═══ */}
+      <header className="flex items-center gap-3 px-3 py-2 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shrink-0 z-30">
+        <button onClick={() => navigate("/")}
+          className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
           <ArrowLeft className="h-4 w-4" />
         </button>
+
         <div className="shrink-0">{typeIcon[doc.type]}</div>
+
         <input
           type="text"
           value={title}
           onChange={(e) => handleTitleChange(e.target.value)}
-          className="flex-1 bg-transparent text-sm font-medium text-gray-900 dark:text-white placeholder:text-gray-400 outline-none min-w-0"
+          className="flex-1 bg-transparent text-sm font-medium text-gray-900 dark:text-white placeholder:text-gray-400 outline-none min-w-0 py-1"
           placeholder="Untitled document"
         />
-        <div className={cn("flex items-center gap-1 text-xs font-medium shrink-0", saveState === "saved" ? "text-emerald-600" : saveState === "saving" ? "text-amber-500" : "text-gray-400")}>
-          {saveState === "saving" ? <Cloud className="h-3 w-3 animate-pulse" /> : <CheckCircle2 className="h-3 w-3" />}
-          {saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving…" : "Unsaved"}
+
+        {/* Save state */}
+        <div className={cn(
+          "flex items-center gap-1 text-xs font-medium shrink-0 transition-colors",
+          saveState === "saved" ? "text-emerald-600 dark:text-emerald-400" :
+          saveState === "saving" ? "text-amber-500" : "text-gray-400"
+        )}>
+          {saveState === "saving" ? <Cloud className="h-3.5 w-3.5 animate-pulse" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+          <span className="hidden sm:inline">{saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving…" : "Unsaved"}</span>
         </div>
-        <div className="flex items-center gap-2 ml-2">
-          <div className="relative">
+
+        <div className="flex items-center gap-2 ml-1">
+          {/* AI Assistant */}
+          {doc.type === "text" && (
+            <div className="relative" ref={aiRef}>
+              <button onClick={() => setShowAI(v => !v)}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-purple-600 dark:text-purple-400 hover:bg-purple-50 dark:hover:bg-purple-900/30 rounded-lg transition-colors border border-purple-200 dark:border-purple-700">
+                <Sparkles className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">AI</span>
+              </button>
+              {showAI && (
+                <div className="absolute right-0 top-9 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl p-3 w-64">
+                  <p className="text-xs font-bold text-gray-700 dark:text-gray-300 mb-2.5 flex items-center gap-1.5">
+                    <Sparkles className="h-3.5 w-3.5 text-purple-500" /> AI Writing Assistant
+                  </p>
+                  <div className="space-y-1.5">
+                    {[
+                      { label: "✨ Summarize", action: "summarize" },
+                      { label: "✏️ Rewrite (cleaner)", action: "rewrite" },
+                      { label: "✅ Fix grammar", action: "grammar" },
+                    ].map(a => (
+                      <button key={a.action} disabled={aiLoading} onClick={() => void handleAiAction(a.action)}
+                        className="w-full text-left px-3 py-2 text-xs rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 transition-colors disabled:opacity-50">
+                        {a.label}
+                      </button>
+                    ))}
+                    <div className="pt-1.5 border-t border-gray-100 dark:border-gray-700">
+                      <div className="flex items-center gap-1.5 mb-1">
+                        <Languages className="h-3.5 w-3.5 text-blue-500" />
+                        <span className="text-xs text-gray-500">Translate to:</span>
+                      </div>
+                      <div className="flex gap-1">
+                        <input value={aiPrompt} onChange={e => setAiPrompt(e.target.value)} placeholder="Language…"
+                          className="flex-1 text-xs px-2 py-1.5 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none focus:border-blue-400" />
+                        <button disabled={aiLoading} onClick={() => void handleAiAction("translate")}
+                          className="px-2.5 py-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50 transition-colors">
+                          Go
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Export */}
+          <div className="relative" ref={exportRef}>
             <button onClick={() => setShowExport(v => !v)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors">
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors border border-gray-200 dark:border-gray-700">
               <Download className="h-3.5 w-3.5" />
-              Export
+              <span className="hidden sm:inline">Export</span>
               <ChevronDown className="h-3 w-3" />
             </button>
             {showExport && (
-              <div className="absolute right-0 top-9 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-lg py-1 min-w-[160px]">
-                {doc.type === "text" && (<>
-                  <button type="button" onClick={async () => {
-                    setShowExport(false);
-                    // Find the ProseMirror element
-                    const el = document.querySelector(".ProseMirror") as HTMLElement | null;
-                    if (el) await exportAsPdf(el, doc.title);
-                  }} className="w-full text-left px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-gray-700 flex items-center gap-2">
-                    📄 Export as PDF
-                  </button>
-                  <button type="button" onClick={() => {
-                    setShowExport(false);
-                    const blob = new Blob([doc.content || ""], { type: "text/html" });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a"); a.href = url; a.download = `${doc.title || "document"}.html`;
-                    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000);
-                  }} className="w-full text-left px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-gray-700 flex items-center gap-2">
-                    🌐 Export as HTML
-                  </button>
-                  <button type="button" onClick={() => {
-                    setShowExport(false);
-                    const text = document.querySelector(".ProseMirror")?.textContent ?? doc.content ?? "";
-                    const blob = new Blob([text], { type: "text/plain" });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a"); a.href = url; a.download = `${doc.title || "document"}.txt`;
-                    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000);
-                  }} className="w-full text-left px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-gray-700 flex items-center gap-2">
-                    📝 Export as TXT
-                  </button>
-                </>)}
+              <div className="absolute right-0 top-9 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl py-1.5 min-w-[170px]">
+                {doc.type === "text" && (
+                  <>
+                    <button type="button" onClick={async () => {
+                      setShowExport(false);
+                      const el = document.querySelector(".ProseMirror") as HTMLElement | null;
+                      if (el) await exportAsPdf(el, title);
+                    }} className="w-full text-left px-4 py-2.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-2.5 transition-colors">
+                      📄 Export as PDF
+                    </button>
+                    <button type="button" onClick={() => { setShowExport(false); exportHtml(); }}
+                      className="w-full text-left px-4 py-2.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-2.5 transition-colors">
+                      🌐 Export as HTML
+                    </button>
+                    <button type="button" onClick={() => { setShowExport(false); exportTxt(); }}
+                      className="w-full text-left px-4 py-2.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-2.5 transition-colors">
+                      📝 Export as TXT
+                    </button>
+                  </>
+                )}
                 {doc.type === "pdf" && (
-                  <p className="px-4 py-2 text-xs text-gray-400">Use the PDF toolbar to export.</p>
+                  <p className="px-4 py-3 text-xs text-gray-400">Use the PDF toolbar to export.</p>
                 )}
               </div>
             )}
           </div>
-          <button className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors">
+
+          {/* Share */}
+          <button className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors">
             <Share2 className="h-3.5 w-3.5" />
-            Share
+            <span className="hidden sm:inline">Share</span>
           </button>
         </div>
       </header>
 
-      {/* Editor body */}
+      {/* ═══ EDITOR BODY ═══ */}
       <div className="flex-1 overflow-hidden">
         {doc.type === "pdf" ? (
           <PdfEditor storageUrl={pdfUrl} />
         ) : doc.type === "image" ? (
-          <ImageDocViewer storagePath={doc.storage_path} />
+          <ImageViewer storagePath={doc.storage_path} />
         ) : (
           <RichTextEditor
             content={docxContent ?? doc.content}
             onChange={handleContentChange}
-            onExportPdf={(el) => void exportAsPdf(el, doc.title)}
+            onExportPdf={(el) => void exportAsPdf(el, title)}
           />
         )}
       </div>
@@ -189,7 +299,7 @@ export function EditorPage() {
   );
 }
 
-function ImageDocViewer({ storagePath }: { storagePath: string | null }) {
+function ImageViewer({ storagePath }: { storagePath: string | null }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     if (!storagePath) return;
@@ -200,7 +310,7 @@ function ImageDocViewer({ storagePath }: { storagePath: string | null }) {
   if (!url) return <div className="flex h-full items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-blue-500" /></div>;
   return (
     <div className="flex-1 overflow-auto bg-gray-100 dark:bg-gray-900 p-8 flex justify-center">
-      <img src={url} alt="Document" className="max-w-4xl w-full shadow-lg rounded" />
+      <img src={url} alt="Document" className="max-w-4xl w-full shadow-xl rounded-lg" />
     </div>
   );
 }
