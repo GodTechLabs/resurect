@@ -536,10 +536,26 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     const out = await flatten();
     if (!out || !onSaveBytes) return;
     await onSaveBytes(out);
+    const kept = Object.fromEntries(Object.entries(lines).map(([n, list]) => [n, list.map((l) => {
+      const o = objs.find((v) => v.kind === "text" && v.group === `${n}:${l.x}:${l.y}`);
+      if (!o) return l;
+      const size = o.size ?? l.size;
+      return { ...l, text: o.text?.trim() ?? "", size, w: Math.max(l.w, (o.text?.length ?? 0) * size * 0.55) };
+    })]));
     await adopt(out);
+    setLines(kept);
     setObjs([]); setPast([]); setFuture([]); setDirty(false);
     toast.success("Saved");
   });
+
+  // The check mark: wait for the typed text to land, then write the file.
+  const [saveNow, setSaveNow] = useState(false);
+  useEffect(() => {
+    if (!saveNow) return;
+    setSaveNow(false);
+    if (onSaveBytes && objs.some((o) => !o.original || o.original !== signature_(o))) void doSave();
+  }, [saveNow]);
+  const finishEdit = () => { setSelected(null); setSaveNow(true); };
 
   /* ───────────── render ───────────── */
 
@@ -892,6 +908,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
                 onMove={onMove}
                 onUp={onUp}
                 onSelect={setSelected}
+                onDone={finishEdit}
                 onUpdate={updateObj}
                 onRemove={removeObj}
                 startDrag={(id, dx, dy, resize) => { dragRef.current = { id, dx, dy, resize }; }}
@@ -1064,6 +1081,7 @@ interface PageViewProps {
   onMove: (x: number, y: number) => void;
   onUp: () => void;
   onSelect: (id: string | null) => void;
+  onDone: () => void;
   onUpdate: (id: string, patch: Partial<PdfObj>) => void;
   onRemove: (id: string) => void;
   startDrag: (id: string, dx: number, dy: number, resize?: boolean) => void;
@@ -1071,7 +1089,7 @@ interface PageViewProps {
 
 function PageView({
   pageNum, size, scale, night, active, pdfDoc, objs, selected, tool,
-  onDown, onMove, onUp, onSelect, onUpdate, onRemove, startDrag, lines, onEditLine,
+  onDown, onMove, onUp, onSelect, onUpdate, onRemove, startDrag, lines, onEditLine, onDone,
 }: PageViewProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -1136,7 +1154,8 @@ function PageView({
               onKeyDown={(e) => {
                 if (e.key !== "Escape" && !(e.key === "Enter" && !e.shiftKey)) return;
                 e.preventDefault(); e.stopPropagation();
-                e.currentTarget.blur(); onSelect(null);
+                e.currentTarget.blur();
+                if (e.key === "Enter") onDone(); else onSelect(null);
               }}
               onPointerDown={(e) => e.stopPropagation()}
               className="outline-none whitespace-pre leading-tight empty:before:content-[attr(data-ph)] empty:before:text-gray-400"
@@ -1153,8 +1172,8 @@ function PageView({
                   <div title="Drag to move"
                     onPointerDown={(e) => { e.stopPropagation(); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }}
                     className="px-1.5 h-5 bg-blue-500 text-white text-[10px] rounded cursor-move flex items-center">⠿ move</div>
-                  <button onPointerDown={(e) => e.stopPropagation()} onClick={() => onSelect(null)}
-                    className="px-2 h-5 bg-emerald-600 text-white text-[10px] font-semibold rounded">✓ Done</button>
+                  <button onPointerDown={(e) => e.stopPropagation()} onClick={onDone} title="Save and close (Enter)"
+                    className="px-2 h-6 bg-emerald-600 text-white text-xs font-semibold rounded flex items-center gap-1"><Check className="h-3.5 w-3.5" /> Save</button>
                   <button onPointerDown={(e) => e.stopPropagation()} onClick={() => onRemove(o.id)}
                     title={o.group ? "Put the original back" : "Delete"} aria-label={o.group ? "Put the original back" : "Delete"}
                     className="h-5 w-5 bg-red-500 text-white rounded flex items-center justify-center"><X className="h-3 w-3" /></button>
