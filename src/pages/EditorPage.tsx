@@ -44,6 +44,8 @@ export function EditorPage() {
   const role = useRole(doc);
   const editable = !!role && canEdit(role);
   const [showShare, setShowShare] = useState(false);
+  const pdfDirty = useRef(false);
+  const onPdfDirty = useCallback((d: boolean) => { pdfDirty.current = d; }, []);
   const [title, setTitle] = useState("");
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [docxContent, setDocxContent] = useState<string | null>(null);
@@ -233,7 +235,7 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
   return (
     <div className="flex flex-col h-screen bg-white dark:bg-gray-900">
       <header className="flex items-center gap-3 px-3 py-2 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shrink-0 z-30">
-        <button onClick={() => navigate("/")} title="Back to documents"
+        <button onClick={() => { if (!pdfDirty.current || window.confirm("Leave without saving your changes?")) navigate("/"); }} title="Back to documents"
           className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
           <ArrowLeft className="h-4 w-4" />
         </button>
@@ -309,7 +311,7 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
       <div className="flex-1 flex overflow-hidden">
         <div className="flex-1 overflow-hidden">
           {doc.type === "pdf" ? (
-            <PdfEditor load={doc.storage_path ? loadPdf : null} fileName={title || "document"} onSaveBytes={editable ? savePdfBytes : undefined} />
+            <PdfEditor load={doc.storage_path ? loadPdf : null} fileName={title || "document"} onSaveBytes={editable ? savePdfBytes : undefined} onDirtyChange={onPdfDirty} />
           ) : doc.type === "image" ? (
             <ImageViewer storagePath={doc.storage_path} />
           ) : (

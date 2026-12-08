@@ -16,7 +16,7 @@ import {
   searchPages, type SearchHit, pageToDataUrl, pageToBlob, downloadBlob, ocrPage,
   rotatePage, duplicatePage, deletePage, movePage, extractPages, mergePdfs,
   addPageNumbers, addWatermark, cropPages, resetCrop, optimisePdf, bakeObjects,
-  downloadBytes, downloadText, parsePageRange, detectLines, type TextLine,
+  downloadBytes, downloadText, parsePageRange, detectLines, type TextLine, type FontName,
 } from "@/lib/pdf-tools";
 
 type Tool =
@@ -48,6 +48,11 @@ const DRAG_TOOLS = new Set<Tool>(["draw", "highlight", "rect", "circle", "line",
 const SWATCHES = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#3b82f6", "#8b5cf6", "#ec4899", "#000000"];
 const HL_SWATCHES = ["#fef08a", "#86efac", "#93c5fd", "#f9a8d4", "#fca5a5", "#c4b5fd"];
 const STAMPS = ["APPROVED", "DRAFT", "CONFIDENTIAL", "REVIEWED", "URGENT", "PAID", "VOID", "COPY"];
+const CSS_FONT: Record<FontName, string> = {
+  sans: "Helvetica, Arial, sans-serif", serif: "'Times New Roman', Times, serif", mono: "'Courier New', Courier, monospace",
+};
+const signature_ = (o: PdfObj) => [o.x, o.y, o.text?.trim(), o.size, !!o.bold, !!o.italic, o.font ?? "sans"].join("|");
+
 const OCR_LANGS = [
   { code: "eng", label: "English" }, { code: "fra", label: "French" },
   { code: "spa", label: "Spanish" }, { code: "deu", label: "German" },
@@ -60,9 +65,10 @@ interface Props {
   load: (() => Promise<Uint8Array>) | null;
   fileName?: string;
   onSaveBytes?: (bytes: Uint8Array) => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
+export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyChange }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const mergeInputRef = useRef<HTMLInputElement>(null);
@@ -97,6 +103,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
   const [fontSize, setFontSize] = useState(14);
   const [bold, setBold] = useState(false);
   const [italic, setItalic] = useState(false);
+  const [font, setFont] = useState<FontName>("sans");
   const [stampText, setStampText] = useState("APPROVED");
   const [signature, setSignature] = useState<string | null>(() => localStorage.getItem("resurect-signature"));
 
@@ -219,7 +226,9 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
     setDirty(true);
   }, []);
   const removeObj = useCallback((id: string) => {
-    commit(objs.filter((o) => o.id !== id));
+    // removing retyped text also removes its patch, bringing the original back
+    const group = objs.find((o) => o.id === id)?.group;
+    commit(objs.filter((o) => o.id !== id && (!group || o.group !== group)));
     setSelected(null);
   }, [commit, objs]);
 
@@ -280,13 +289,31 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
     })();
   }, [tool, pdfDoc, page, lines, ocrLang]);
 
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty, onDirtyChange]);
+
+  // Opening a line and changing nothing must leave the printed original untouched.
+  useEffect(() => {
+    const idle = objs.filter((o) => o.original && o.id !== selected && o.original === signature_(o));
+    if (!idle.length) return;
+    const groups = new Set(idle.map((o) => o.group));
+    const next = objs.filter((o) => !o.group || !groups.has(o.group));
+    setObjs(next);
+    if (!next.length) setDirty(false);
+  }, [objs, selected]);
+
   /** Covers the printed line with paper colour and puts editable text in its place. */
   function editLine(pageNum: number, line: TextLine) {
     const pad = line.h * 0.12;
-    const cover: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "cover", x: line.x - pad, y: line.y - pad, w: line.w + pad * 2, h: line.h + pad * 2, color: line.paper };
-    const text: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "text", x: line.x, y: line.baseline - line.size, w: line.w, h: line.size * 1.4, color: line.ink, text: line.text, size: line.size };
+    const cover: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "cover", group: `${pageNum}:${line.x}:${line.y}`, x: line.x - pad, y: line.y - pad, w: line.w + pad * 2, h: line.h + pad * 2, color: line.paper };
+    const text: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "text", x: line.x, y: line.baseline - line.size, w: line.w, h: line.size * 1.4, color: line.ink, text: line.text, size: line.size, font, group: cover.group };
+    text.original = signature_(text);
     commit([...objs, cover, text]);
-    setLines((all) => ({ ...all, [pageNum]: all[pageNum].filter((l) => l !== line) }));
     setSelected(text.id);
     setTimeout(() => document.getElementById(`t-${text.id}`)?.focus(), 30);
   }
@@ -307,7 +334,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
   }
 
   function onDown(pageNum: number, x: number, y: number) {
-    if (tool === "edit") return;
+    if (tool === "edit") { setSelected(null); return; }
     if (tool === "eraser") {
       const hit = hitTest(pageNum, x, y);
       if (hit) removeObj(hit.id);
@@ -628,6 +655,11 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
                       onChange={(e) => { const v = Number(e.target.value); setFontSize(v); if (sel) updateObj(sel.id, { size: v, h: v * 1.4 }); }}
                       className="w-14 text-xs px-1.5 py-1 border border-gray-200 dark:border-gray-600 rounded bg-white dark:bg-gray-700 outline-none" />
                     <span className="text-xs text-gray-400">pt</span>
+                    <select aria-label="Font" value={(sel?.kind === "text" ? sel.font : font) ?? "sans"}
+                      onChange={(e) => { const v = e.target.value as FontName; setFont(v); if (sel?.kind === "text") updateObj(sel.id, { font: v }); }}
+                      className="text-xs py-1 border border-gray-200 dark:border-gray-600 rounded bg-white dark:bg-gray-700">
+                      <option value="sans">Arial</option><option value="serif">Times</option><option value="mono">Courier</option>
+                    </select>
                     <button onClick={() => { const v = !(sel?.kind === "text" ? sel.bold : bold); setBold(v); if (sel?.kind === "text") updateObj(sel.id, { bold: v }); }}
                       className={cn("p-1.5 rounded border", (sel?.kind === "text" ? sel.bold : bold) ? "bg-blue-100 border-blue-300 text-blue-700" : "border-gray-200 dark:border-gray-600 text-gray-500")}>
                       <Bold className="h-3.5 w-3.5" />
@@ -854,7 +886,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
                 objs={liveObjs.filter((o) => o.page === i + 1)}
                 selected={selected}
                 tool={tool}
-                lines={tool === "edit" ? lines[i + 1] : undefined}
+                lines={tool === "edit" ? lines[i + 1]?.filter((l) => !objs.some((o) => o.group === `${i + 1}:${l.x}:${l.y}`)) : undefined}
                 onEditLine={editLine}
                 onDown={onDown}
                 onMove={onMove}
@@ -1101,21 +1133,32 @@ function PageView({
             onPointerDown={(e) => { e.stopPropagation(); onSelect(o.id); }}>
             <div id={`t-${o.id}`} contentEditable suppressContentEditableWarning data-ph="Type…"
               onBlur={(e) => onUpdate(o.id, { text: e.currentTarget.innerText })}
+              onKeyDown={(e) => {
+                if (e.key !== "Escape" && !(e.key === "Enter" && !e.shiftKey)) return;
+                e.preventDefault(); e.stopPropagation();
+                e.currentTarget.blur(); onSelect(null);
+              }}
               onPointerDown={(e) => e.stopPropagation()}
               className="outline-none whitespace-pre leading-tight empty:before:content-[attr(data-ph)] empty:before:text-gray-400"
               style={{
                 fontSize: (o.size ?? 14) * scale, color: o.color,
                 fontWeight: o.bold ? 700 : 400, fontStyle: o.italic ? "italic" : "normal",
-                fontFamily: "Helvetica, Arial, sans-serif",
+                fontFamily: CSS_FONT[o.font ?? "sans"],
               }}>
               {o.text}
             </div>
             {selected === o.id && (
               <>
-                <div title="Drag to move"
-                  onPointerDown={(e) => { e.stopPropagation(); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }}
-                  className="absolute -top-5 left-0 px-1.5 h-4 bg-blue-500 text-white text-[9px] rounded cursor-move flex items-center">⠿ move</div>
-                <button onClick={() => onRemove(o.id)} className="absolute -top-5 -right-5 bg-red-500 text-white rounded-full p-0.5"><X className="h-3 w-3" /></button>
+                <div className="absolute -top-6 left-0 flex items-center gap-1 whitespace-nowrap">
+                  <div title="Drag to move"
+                    onPointerDown={(e) => { e.stopPropagation(); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }}
+                    className="px-1.5 h-5 bg-blue-500 text-white text-[10px] rounded cursor-move flex items-center">⠿ move</div>
+                  <button onPointerDown={(e) => e.stopPropagation()} onClick={() => onSelect(null)}
+                    className="px-2 h-5 bg-emerald-600 text-white text-[10px] font-semibold rounded">✓ Done</button>
+                  <button onPointerDown={(e) => e.stopPropagation()} onClick={() => onRemove(o.id)}
+                    title={o.group ? "Put the original back" : "Delete"} aria-label={o.group ? "Put the original back" : "Delete"}
+                    className="h-5 w-5 bg-red-500 text-white rounded flex items-center justify-center"><X className="h-3 w-3" /></button>
+                </div>
               </>
             )}
           </div>

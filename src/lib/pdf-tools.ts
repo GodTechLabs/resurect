@@ -14,7 +14,14 @@ export type ObjKind =
   | "image" | "note" | "stamp" | "link" | "redact" | "cover";
 
 /** All coordinates are in PDF points with the origin at the TOP-LEFT of the page. */
+export type FontName = "sans" | "serif" | "mono";
+
 export interface PdfObj {
+  font?: FontName;
+  /** Ties retyped text to the patch covering the printed words. */
+  group?: string;
+  /** What the retyped text looked like before any change. */
+  original?: string;
   id: string;
   page: number;
   kind: ObjKind;
@@ -240,6 +247,20 @@ export async function detectLines(dataUrl: string, scale: number, lang: string):
     measure.font = "100px Helvetica, Arial, sans-serif";
     return (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines))
       .filter((l) => l.text.trim() && l.confidence > 30)
+      .flatMap((l) => {
+        const gap = (l.bbox.y1 - l.bbox.y0) * 0.8;
+        const groups: (typeof l.words)[] = [];
+        for (const word of l.words) {
+          const last = groups[groups.length - 1];
+          if (last && word.bbox.x0 - last[last.length - 1].bbox.x1 < gap) last.push(word);
+          else groups.push([word]);
+        }
+        return groups.map((words) => ({
+          baseline: l.baseline,
+          text: words.map((w) => w.text).join(" "),
+          bbox: { x0: words[0].bbox.x0, x1: words[words.length - 1].bbox.x1, y0: l.bbox.y0, y1: l.bbox.y1 },
+        }));
+      })
       .map((l) => {
         const { x0, y0, x1, y1 } = l.bbox;
         const text = l.text.trim();
@@ -456,16 +477,15 @@ export function wrapText(text: string, font: PDFFont, size: number, maxWidth: nu
   return out.filter((l, i, a) => l || i < a.length - 1);
 }
 
-async function pickFont(doc: PDFDocument, bold?: boolean, italic?: boolean): Promise<PDFFont> {
-  const name =
-    bold && italic
-      ? StandardFonts.HelveticaBoldOblique
-      : bold
-        ? StandardFonts.HelveticaBold
-        : italic
-          ? StandardFonts.HelveticaOblique
-          : StandardFonts.Helvetica;
-  return doc.embedFont(name);
+async function pickFont(doc: PDFDocument, bold?: boolean, italic?: boolean, font: FontName = "sans"): Promise<PDFFont> {
+  const F = StandardFonts;
+  // regular, bold, italic, bold italic
+  const family = {
+    sans: [F.Helvetica, F.HelveticaBold, F.HelveticaOblique, F.HelveticaBoldOblique],
+    serif: [F.TimesRoman, F.TimesRomanBold, F.TimesRomanItalic, F.TimesRomanBoldItalic],
+    mono: [F.Courier, F.CourierBold, F.CourierOblique, F.CourierBoldOblique],
+  }[font];
+  return doc.embedFont(family[(bold ? 1 : 0) + (italic ? 2 : 0)]);
 }
 
 /** Burns every object onto its page. Y is flipped from top-left to PDF's bottom-left. */
@@ -488,10 +508,10 @@ export async function bakeObjects(bytes: Uint8Array, objs: PdfObj[]): Promise<Ui
         break;
       case "text": {
         if (!o.text?.trim()) break;
-        const key = `${o.bold ? "b" : ""}${o.italic ? "i" : ""}`;
+        const key = `${o.font ?? "sans"}${o.bold ? "b" : ""}${o.italic ? "i" : ""}`;
         let font = fonts.get(key);
         if (!font) {
-          font = await pickFont(doc, o.bold, o.italic);
+          font = await pickFont(doc, o.bold, o.italic, o.font);
           fonts.set(key, font);
         }
         const size = o.size ?? 14;
