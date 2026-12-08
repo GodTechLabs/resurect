@@ -61,6 +61,8 @@ const OCR_LANGS = [
   { code: "chi_sim", label: "Chinese" }, { code: "rus", label: "Russian" },
 ];
 
+interface Snapshot { objs: PdfObj[]; bytes: Uint8Array }
+
 interface Props {
   load: (() => Promise<Uint8Array>) | null;
   fileName?: string;
@@ -92,8 +94,8 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
   const [lines, setLines] = useState<Record<number, TextLine[]>>({});
   const [panel, setPanel] = useState<SidePanel>("tools");
   const [objs, setObjs] = useState<PdfObj[]>([]);
-  const [past, setPast] = useState<PdfObj[][]>([]);
-  const [future, setFuture] = useState<PdfObj[][]>([]);
+  const [past, setPast] = useState<Snapshot[]>([]);
+  const [future, setFuture] = useState<Snapshot[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
 
@@ -108,7 +110,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
   const [signature, setSignature] = useState<string | null>(() => localStorage.getItem("resurect-signature"));
 
   const draft = useRef<PdfObj | null>(null);
-  const dragRef = useRef<{ id: string; dx: number; dy: number; resize?: boolean } | null>(null);
+  const dragRef = useRef<{ id: string; dx: number; dy: number; resize?: boolean; moved?: boolean } | null>(null);
   const [tick, setTick] = useState(0);
 
   const [pageTexts, setPageTexts] = useState<string[] | null>(null);
@@ -213,12 +215,17 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
 
   /* ───────────── object helpers ───────────── */
 
-  const commit = useCallback((next: PdfObj[]) => {
-    setPast((p) => [...p.slice(-50), objs]);
+  function remember() {
+    if (!bytes) return;
+    setPast((p) => [...p.slice(-30), { objs, bytes }]);
     setFuture([]);
+  }
+
+  const commit = useCallback((next: PdfObj[]) => {
+    remember();
     setObjs(next);
     setDirty(true);
-  }, [objs]);
+  }, [objs, bytes]);
 
   const addObj = useCallback((o: PdfObj) => commit([...objs, o]), [commit, objs]);
   const updateObj = useCallback((id: string, patch: Partial<PdfObj>) => {
@@ -240,17 +247,28 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     commit(dir === "front" ? [...rest, o] : [o, ...rest]);
   }
 
+  async function restore(to: Snapshot) {
+    setSelected(null);
+    setObjs(to.objs);
+    if (to.bytes === bytes) { setDirty(true); return; }
+    // The file itself changed since then: put that version back, and save it if nothing is pending.
+    await run("Restoring", async () => {
+      await adopt(to.bytes);
+      if (!to.objs.length && onSaveBytes) { await onSaveBytes(to.bytes); setDirty(false); }
+      else setDirty(true);
+    });
+  }
   function undo() {
-    if (!past.length) return;
-    setFuture((f) => [objs, ...f]);
-    setObjs(past[past.length - 1]);
+    if (!past.length || !bytes || busy) return;
+    setFuture((f) => [{ objs, bytes }, ...f]);
     setPast((p) => p.slice(0, -1));
+    void restore(past[past.length - 1]);
   }
   function redo() {
-    if (!future.length) return;
-    setPast((p) => [...p, objs]);
-    setObjs(future[0]);
+    if (!future.length || !bytes || busy) return;
+    setPast((p) => [...p, { objs, bytes }]);
     setFuture((f) => f.slice(1));
+    void restore(future[0]);
   }
 
   useEffect(() => {
@@ -304,6 +322,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     const groups = new Set(idle.map((o) => o.group));
     const next = objs.filter((o) => !o.group || !groups.has(o.group));
     setObjs(next);
+    setPast((p) => p.slice(0, -1));
     if (!next.length) setDirty(false);
   }, [objs, selected]);
 
@@ -383,6 +402,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
       const d = dragRef.current;
       const o = objs.find((v) => v.id === d.id);
       if (!o) return;
+      if (!d.moved) { d.moved = true; remember(); }
       if (d.resize) updateObj(d.id, { w: Math.max(20, x - o.x), h: Math.max(14, y - o.y) });
       else updateObj(d.id, { x: x - d.dx, y: y - d.dy });
       return;
@@ -394,7 +414,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
   }
 
   function onUp() {
-    if (dragRef.current) { dragRef.current = null; setPast((p) => [...p.slice(-50), objs]); return; }
+    if (dragRef.current) { dragRef.current = null; return; }
     const d = draft.current;
     draft.current = null;
     if (!d) return;
@@ -454,7 +474,10 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
   const docOp = (label: string, fn: (b: Uint8Array) => Promise<Uint8Array>, done: string) =>
     run(label, async () => {
       if (!bytes) return;
-      await adopt(await fn(bytes));
+      const next = await fn(bytes);
+      remember();
+      await adopt(next);
+      setDirty(true);
       toast.success(done);
     });
 
@@ -517,7 +540,10 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     e.target.value = "";
     if (!file || !bytes) return;
     void run("Merging", async () => {
-      await adopt(await mergePdfs(bytes, await file.arrayBuffer()));
+      const next = await mergePdfs(bytes, await file.arrayBuffer());
+      remember();
+      await adopt(next);
+      setDirty(true);
       toast.success(`Merged ${file.name}`);
     });
   }
@@ -544,7 +570,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     })]));
     await adopt(out);
     setLines(kept);
-    setObjs([]); setPast([]); setFuture([]); setDirty(false);
+    setObjs([]); setDirty(false);
     toast.success("Saved");
   });
 
