@@ -22,14 +22,19 @@ export function EditorPage() {
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [docxContent, setDocxContent] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
+  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const titleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (doc) {
       setTitle(doc.title);
-      // If doc has a storage_path and it's a DOCX, convert it
       if (doc.storage_path && /\.(docx|doc)$/i.test(doc.storage_path) && !doc.content && !docxContent) {
         void loadDocx(doc.storage_path);
+      }
+      if (doc.storage_path && doc.type === "pdf" && !pdfUrl) {
+        supabase.storage.from("resurect-files").createSignedUrl(doc.storage_path, 3600).then(({ data }) => {
+          if (data) setPdfUrl(data.signedUrl);
+        });
       }
     }
   }, [doc]);
@@ -103,7 +108,18 @@ export function EditorPage() {
           {saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving…" : "Unsaved"}
         </div>
         <div className="flex items-center gap-2 ml-2">
-          <button className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors">
+          <button
+            onClick={() => {
+              if (doc.type === "text") {
+                const blob = new Blob([doc.content || ""], { type: "text/html" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url; a.download = `${doc.title || "document"}.html`;
+                document.body.append(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 30000);
+              }
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors">
             <Download className="h-3.5 w-3.5" />
             Export
           </button>
@@ -117,7 +133,7 @@ export function EditorPage() {
       {/* Editor body */}
       <div className="flex-1 overflow-hidden">
         {doc.type === "pdf" ? (
-          <PdfEditor />
+          <PdfEditor storageUrl={pdfUrl} />
         ) : doc.type === "image" ? (
           <ImageDocViewer storagePath={doc.storage_path} />
         ) : (

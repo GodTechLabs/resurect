@@ -7,7 +7,7 @@ const tools: [Tool, string][] = [["select","Select"],["replace","Edit text"],["t
 const button = "inline-flex items-center justify-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm hover:bg-muted disabled:opacity-40";
 const inputClass = "w-full rounded-md border border-border bg-background px-3 py-2 text-sm";
 
-export function PdfEditor() {
+export function PdfEditor({ storageUrl }: { storageUrl?: string | null }) {
   const [pages,setPages] = useState<EditorPage[]>([]);
   const [selected,setSelected] = useState("");
   const [tool,setTool] = useState<Tool>("select");
@@ -39,6 +39,23 @@ export function PdfEditor() {
   const selectedEdit = current?.edits.find(e => e.id === active);
 
   useEffect(() => setHydrated(true),[]);
+
+  // Auto-load PDF from Supabase storage URL
+  useEffect(() => {
+    if (!storageUrl || pages.length) return;
+    setBusy("Loading PDF…");
+    fetch(storageUrl)
+      .then(r => r.blob())
+      .then(blob => {
+        const file = new File([blob], "document.pdf", { type: "application/pdf" });
+        return openEditorPdf(file, MAX_EDITOR_PAGES);
+      })
+      .then(fresh => { commit(fresh); setSelected(fresh[0]?.id ?? ""); setActive(""); })
+      .catch(e => setError(e instanceof Error ? e.message : "Could not load PDF."))
+      .finally(() => setBusy(""));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storageUrl]);
+
   useEffect(() => {
     if (!pages.length) return;
     const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); };
