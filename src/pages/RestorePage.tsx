@@ -122,6 +122,38 @@ export function RestorePage() {
     return texts.join("<hr>") + "<h2>Restored pages</h2>" + scans.map((s) => `<img src="${s}">`).join("");
   }
 
+  /** The restored pages as one PDF, sized like normal paper. */
+  async function buildPdf(): Promise<Blob> {
+    const pdf = await PDFDocument.create();
+    for (const p of done) {
+      const c = await toCanvas(p.restored!, 2400);
+      const img = await pdf.embedJpg(await (await toBlob(c, "image/jpeg")).arrayBuffer());
+      const width = img.width > img.height ? 792 : 612;
+      const height = (img.height * width) / img.width;
+      pdf.addPage([width, height]).drawImage(img, { x: 0, y: 0, width, height });
+    }
+    return new Blob([(await pdf.save()) as BlobPart], { type: "application/pdf" });
+  }
+
+  /** Saves the revived file into Resurect and opens it with Edit text switched on. */
+  async function openRevived() {
+    try {
+      setBusy("Saving your revived file…");
+      const safe = title.replace(/[^\w-]+/g, "-").slice(0, 60) || "document";
+      const path = `${user!.id}/${Date.now()}-${safe}.pdf`;
+      const upload = await supabase.storage.from("resurect-files").upload(path, await buildPdf(), { contentType: "application/pdf" });
+      if (upload.error) throw upload.error;
+      const { data, error } = await supabase.from("resurect_documents")
+        .insert({ user_id: user!.id, title: `${title} (restored)`, type: "pdf", content: "", word_count: 0, storage_path: path })
+        .select("id").single();
+      if (error) throw error;
+      navigate(`/doc/${data.id}`, { state: { editText: true } });
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+    setBusy("");
+  }
+
   async function openInEditor() {
     try {
       const content = await editableHtml();
@@ -142,13 +174,7 @@ export function RestorePage() {
       if (isText(format)) {
         download(await textExport(await editableHtml(), format, title), `${title}.${format}`);
       } else if (format === "pdf") {
-        const pdf = await PDFDocument.create();
-        for (const p of done) {
-          const c = await toCanvas(p.restored!, 3000);
-          const img = await pdf.embedJpg(await (await toBlob(c, "image/jpeg")).arrayBuffer());
-          pdf.addPage([img.width, img.height]).drawImage(img, { x: 0, y: 0, width: img.width, height: img.height });
-        }
-        download(new Blob([(await pdf.save()) as BlobPart], { type: "application/pdf" }), `${title}-restored.pdf`);
+        download(await buildPdf(), `${title}-restored.pdf`);
       } else {
         for (const p of done) {
           download(await toBlob(await toCanvas(p.restored!, 3000), `image/${format}`), `${p.name}-restored.${format === "jpeg" ? "jpg" : format}`);
@@ -292,9 +318,12 @@ export function RestorePage() {
 
           {done.length > 0 && (
             <div className="space-y-2 border-t border-gray-200 dark:border-gray-700 pt-4">
-              <button type="button" disabled={!!busy} onClick={() => void openInEditor()}
+              <button type="button" disabled={!!busy} onClick={() => void openRevived()}
                 className="w-full flex items-center justify-center gap-2 rounded-xl bg-blue-600 text-white font-semibold py-2.5 disabled:opacity-40">
-                <FileText className="h-4 w-4" /> Edit the text in Resurect
+                <FileText className="h-4 w-4" /> Edit this file in Resurect
+              </button>
+              <button type="button" disabled={!!busy} onClick={() => void openInEditor()} className="w-full text-xs text-blue-500 hover:underline disabled:opacity-40">
+                Or open just the words as a text document
               </button>
               <div className="flex gap-2">
                 <select value={format} onChange={(e) => setFormat(e.target.value as Format)} aria-label="Download format"

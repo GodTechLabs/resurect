@@ -8,6 +8,7 @@ import {
   FilePlus, Check, Eraser, StickyNote, Stamp, Link2, PenLine, EyeOff, Crop,
   Gauge, FileImage, Moon, Sun, MoveUp, MoveDown, Lock, Wrench, MoveHorizontal,
 } from "lucide-react";
+import { useLocation } from "react-router-dom";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
@@ -15,17 +16,18 @@ import {
   searchPages, type SearchHit, pageToDataUrl, pageToBlob, downloadBlob, ocrPage,
   rotatePage, duplicatePage, deletePage, movePage, extractPages, mergePdfs,
   addPageNumbers, addWatermark, cropPages, resetCrop, optimisePdf, bakeObjects,
-  downloadBytes, downloadText, parsePageRange,
+  downloadBytes, downloadText, parsePageRange, detectLines, type TextLine,
 } from "@/lib/pdf-tools";
 
 type Tool =
   | "select" | "text" | "draw" | "highlight" | "rect" | "circle" | "line" | "arrow"
-  | "image" | "note" | "stamp" | "link" | "redact" | "signature" | "eraser";
+  | "image" | "note" | "stamp" | "link" | "redact" | "signature" | "eraser" | "edit";
 type SidePanel = "tools" | "pages" | "search";
 type Modal = "split" | "watermark" | "numbers" | "crop" | "images" | "signature" | "password" | null;
 
 const TOOLS: { id: Tool; icon: React.ReactNode; label: string }[] = [
   { id: "select", icon: <MousePointer className="h-4 w-4" />, label: "Select" },
+  { id: "edit", icon: <PenLine className="h-4 w-4" />, label: "Edit text" },
   { id: "text", icon: <Type className="h-4 w-4" />, label: "Text" },
   { id: "draw", icon: <Pen className="h-4 w-4" />, label: "Draw" },
   { id: "highlight", icon: <Highlighter className="h-4 w-4" />, label: "Highlight" },
@@ -79,7 +81,9 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
   const [thumbs, setThumbs] = useState<string[]>([]);
   const [visible, setVisible] = useState<Set<number>>(new Set([1]));
 
-  const [tool, setTool] = useState<Tool>("select");
+  const location = useLocation();
+  const [tool, setTool] = useState<Tool>((location.state as { editText?: boolean } | null)?.editText ? "edit" : "select");
+  const [lines, setLines] = useState<Record<number, TextLine[]>>({});
   const [panel, setPanel] = useState<SidePanel>("tools");
   const [objs, setObjs] = useState<PdfObj[]>([]);
   const [past, setPast] = useState<PdfObj[][]>([]);
@@ -132,6 +136,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
     setPdfDoc(doc);
     setSizes(dims);
     setPageTexts(null);
+    setLines({});
     setFatal(null);
     setPage((p) => (keepPage ? Math.min(p, doc.numPages) : 1));
     void renderThumbnails(doc).then(setThumbs);
@@ -255,6 +260,37 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
 
   /* ───────────── pointer interaction ───────────── */
 
+  // Read the current page the first time Edit text is used on it.
+  const reading = useRef(new Set<number>());
+  useEffect(() => {
+    if (tool !== "edit" || !pdfDoc || lines[page] || reading.current.has(page)) return;
+    reading.current.add(page);
+    const id = toast.loading(`Finding the text on page ${page}…`);
+    void (async () => {
+      try {
+        const found = await detectLines(await pageToDataUrl(pdfDoc, page), 2.2, ocrLang);
+        setLines((all) => ({ ...all, [page]: found }));
+        if (found.length) toast.success("Click any boxed line to retype it.", { id });
+        else toast.info("No printed text found on this page. Use the Text tool to type on it.", { id });
+      } catch (e) {
+        toast.error(`Could not read the page: ${(e as Error).message}`, { id });
+      } finally {
+        reading.current.delete(page);
+      }
+    })();
+  }, [tool, pdfDoc, page, lines, ocrLang]);
+
+  /** Covers the printed line with paper colour and puts editable text in its place. */
+  function editLine(pageNum: number, line: TextLine) {
+    const pad = line.h * 0.12;
+    const cover: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "cover", x: line.x - pad, y: line.y - pad, w: line.w + pad * 2, h: line.h + pad * 2, color: line.paper };
+    const text: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "text", x: line.x, y: line.baseline - line.size, w: line.w, h: line.size * 1.4, color: line.ink, text: line.text, size: line.size };
+    commit([...objs, cover, text]);
+    setLines((all) => ({ ...all, [pageNum]: all[pageNum].filter((l) => l !== line) }));
+    setSelected(text.id);
+    setTimeout(() => document.getElementById(`t-${text.id}`)?.focus(), 30);
+  }
+
   function hitTest(pageNum: number, x: number, y: number) {
     for (let i = objs.length - 1; i >= 0; i--) {
       const o = objs[i];
@@ -271,6 +307,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
   }
 
   function onDown(pageNum: number, x: number, y: number) {
+    if (tool === "edit") return;
     if (tool === "eraser") {
       const hit = hitTest(pageNum, x, y);
       if (hit) removeObj(hit.id);
@@ -817,6 +854,8 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
                 objs={liveObjs.filter((o) => o.page === i + 1)}
                 selected={selected}
                 tool={tool}
+                lines={tool === "edit" ? lines[i + 1] : undefined}
+                onEditLine={editLine}
                 onDown={onDown}
                 onMove={onMove}
                 onUp={onUp}
@@ -987,6 +1026,8 @@ interface PageViewProps {
   objs: PdfObj[];
   selected: string | null;
   tool: Tool;
+  lines?: TextLine[];
+  onEditLine: (page: number, line: TextLine) => void;
   onDown: (page: number, x: number, y: number) => void;
   onMove: (x: number, y: number) => void;
   onUp: () => void;
@@ -998,7 +1039,7 @@ interface PageViewProps {
 
 function PageView({
   pageNum, size, scale, night, active, pdfDoc, objs, selected, tool,
-  onDown, onMove, onUp, onSelect, onUpdate, onRemove, startDrag,
+  onDown, onMove, onUp, onSelect, onUpdate, onRemove, startDrag, lines, onEditLine,
 }: PageViewProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -1046,6 +1087,13 @@ function PageView({
         onPointerCancel={onUp}>
         <canvas ref={canvasRef} className="block absolute inset-0" style={night ? { filter: "invert(1) hue-rotate(180deg)" } : undefined} />
         {!active && <div className="absolute inset-0 flex items-center justify-center text-xs text-gray-300">Page {pageNum}</div>}
+
+        {lines?.map((l) => (
+          <button key={`${l.x}-${l.y}`} type="button" title={`Edit: ${l.text}`} aria-label={`Edit line: ${l.text}`}
+            onPointerDown={(e) => e.stopPropagation()} onClick={() => onEditLine(pageNum, l)}
+            className="absolute border border-dashed border-blue-400 hover:bg-blue-400/20 cursor-text"
+            style={{ left: l.x * scale, top: l.y * scale, width: l.w * scale, height: l.h * scale }} />
+        ))}
 
         {objs.filter((o) => o.kind === "text").map((o) => (
           <div key={o.id} className={cn("absolute group", selected === o.id && "ring-2 ring-blue-500")}
@@ -1154,6 +1202,9 @@ function drawObjects(ctx: CanvasRenderingContext2D, objs: PdfObj[], scale: numbe
     ctx.lineCap = "round";
     const X = o.x * scale, Y = o.y * scale, W = o.w * scale, Hh = o.h * scale;
     switch (o.kind) {
+      case "cover":
+        ctx.fillRect(X, Y, W, Hh);
+        break;
       case "highlight":
         ctx.globalAlpha = o.opacity ?? 0.35;
         ctx.fillRect(X, Y, W, Hh);

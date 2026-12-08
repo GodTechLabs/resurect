@@ -71,9 +71,16 @@ export function EditorPage() {
   const loadPdf = useCallback(async () => {
     const path = doc?.storage_path;
     if (!path) throw new Error("This document has no file attached.");
-    const { data, error } = await supabase.storage.from("resurect-files").download(path);
-    if (error) throw new Error(`Could not download the file: ${error.message}`);
-    return new Uint8Array(await data.arrayBuffer());
+    // A saved file keeps its path, and the plain download can return an older cached
+    // copy. A unique query string always reaches the current file.
+    const { data: { session } } = await supabase.auth.getSession();
+    const url = `${import.meta.env.VITE_SUPABASE_URL}/storage/v1/object/authenticated/resurect-files/${path.split("/").map(encodeURIComponent).join("/")}?v=${Date.now()}`;
+    const res = await fetch(url, {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${session?.access_token}`, apikey: import.meta.env.VITE_SUPABASE_ANON_KEY },
+    });
+    if (!res.ok) throw new Error(`Could not download the file (error ${res.status}).`);
+    return new Uint8Array(await res.arrayBuffer());
   }, [doc?.storage_path]);
 
   useEffect(() => {
@@ -127,7 +134,7 @@ export function EditorPage() {
     const { error } = await supabase.storage
       .from("resurect-files")
       .update(doc.storage_path, new Blob([bytes.slice() as unknown as BlobPart], { type: "application/pdf" }), {
-        contentType: "application/pdf",
+        contentType: "application/pdf", cacheControl: "0",
       });
     if (error) throw error;
   }, [doc?.storage_path, save]);

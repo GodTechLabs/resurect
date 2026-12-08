@@ -11,7 +11,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 
 export type ObjKind =
   | "text" | "stroke" | "highlight" | "rect" | "circle" | "line" | "arrow"
-  | "image" | "note" | "stamp" | "link" | "redact";
+  | "image" | "note" | "stamp" | "link" | "redact" | "cover";
 
 /** All coordinates are in PDF points with the origin at the TOP-LEFT of the page. */
 export interface PdfObj {
@@ -204,6 +204,57 @@ export async function pageToDataUrl(
   c.height = Math.ceil(vp.height);
   await page.render({ canvasContext: c.getContext("2d")!, canvas: c, viewport: vp }).promise;
   return c.toDataURL("image/png");
+}
+
+export interface TextLine {
+  x: number; y: number; w: number; h: number; baseline: number; size: number;
+  text: string; paper: string; ink: string;
+}
+
+/** Finds each printed line on a page image, with the colours needed to retype it. Units are PDF points. */
+export async function detectLines(dataUrl: string, scale: number, lang: string): Promise<TextLine[]> {
+  const img = new Image();
+  img.src = dataUrl;
+  await img.decode();
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+  ctx.drawImage(img, 0, 0);
+
+  const colours = (x: number, y: number, w: number, h: number) => {
+    const d = ctx.getImageData(x, y, Math.max(1, w), Math.max(1, h)).data;
+    const px: number[][] = [];
+    for (let i = 0; i < d.length; i += 4) px.push([d[i], d[i + 1], d[i + 2]]);
+    px.sort((a, b) => a[0] + a[1] + a[2] - b[0] - b[1] - b[2]);
+    const hex = (c: number[]) => "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("");
+    // paper is the common light shade, ink the common dark one
+    return { paper: hex(px[Math.floor(px.length * 0.8)]), ink: hex(px[Math.floor(px.length * 0.04)]) };
+  };
+
+  const Tesseract = (await import("tesseract.js")).default;
+  const worker = await Tesseract.createWorker(lang, 1);
+  try {
+    const { data } = await worker.recognize(dataUrl, {}, { blocks: true });
+    const measure = document.createElement("canvas").getContext("2d")!;
+    measure.font = "100px Helvetica, Arial, sans-serif";
+    return (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines))
+      .filter((l) => l.text.trim() && l.confidence > 30)
+      .map((l) => {
+        const { x0, y0, x1, y1 } = l.bbox;
+        const text = l.text.trim();
+        const h = (y1 - y0) / scale, w = (x1 - x0) / scale;
+        const fitted = (w * 100) / (measure.measureText(text).width || 1);
+        return {
+          x: x0 / scale, y: y0 / scale, w, h, text,
+          baseline: (l.baseline?.y0 ?? y1 - (y1 - y0) * 0.22) / scale,
+          size: Math.min(h * 1.3, Math.max(h * 0.6, fitted)),
+          ...colours(x0, y0, x1 - x0, y1 - y0),
+        };
+      });
+  } finally {
+    await worker.terminate();
+  }
 }
 
 export async function ocrPage(
@@ -432,6 +483,9 @@ export async function bakeObjects(bytes: Uint8Array, objs: PdfObj[]): Promise<Ui
     const flip = (y: number) => H - y;
 
     switch (o.kind) {
+      case "cover":
+        page.drawRectangle({ x: o.x, y: flip(o.y + o.h), width: o.w, height: o.h, color: col });
+        break;
       case "text": {
         if (!o.text?.trim()) break;
         const key = `${o.bold ? "b" : ""}${o.italic ? "i" : ""}`;
