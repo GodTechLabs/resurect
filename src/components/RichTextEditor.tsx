@@ -104,8 +104,10 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
   const [showFind, setShowFind] = useState(false);
   const [findVal, setFindVal] = useState("");
   const [replaceVal, setReplaceVal] = useState("");
+  const [pageColor, setPageColor] = useState("#ffffff");
+  const [wordWrap, setWordWrap] = useState(true);
   // dropdown open states
-  const [openDrop, setOpenDrop] = useState<"style" | "font" | "size" | "line" | "zoom" | "highlight" | null>(null);
+  const [openDrop, setOpenDrop] = useState<"style" | "font" | "size" | "line" | "zoom" | "highlight" | "page" | null>(null);
 
   const editor = useEditor({
     extensions: [
@@ -395,6 +397,36 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
           <RemoveFormatting className="h-3.5 w-3.5" />
         </TB>
 
+        {/* Page options */}
+        <div className="relative ml-1" onClick={e => e.stopPropagation()}>
+          <button type="button" title="Page options" onClick={() => drop("page")}
+            className="h-7 px-2 flex items-center gap-1 text-xs text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded border border-gray-200 dark:border-gray-600">
+            <span className="h-3.5 w-3.5 rounded-sm border border-gray-300" style={{ background: pageColor }} />
+            <ChevronDown className="h-3 w-3" />
+          </button>
+          {openDrop === "page" && (
+            <div className="absolute top-8 left-0 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl shadow-2xl p-3 min-w-[180px] space-y-3">
+              <div>
+                <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">Page color</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {["#ffffff","#fffde7","#f0fdf4","#eff6ff","#fdf4ff","#fff1f2","#f8fafc","#1e2535"].map(c => (
+                    <button key={c} type="button" onClick={() => { setPageColor(c); closeAll(); }}
+                      className={cn("h-6 w-6 rounded border-2 transition-all", pageColor === c ? "border-blue-500 scale-110" : "border-gray-200 hover:scale-105")}
+                      style={{ background: c }} />
+                  ))}
+                </div>
+              </div>
+              <div>
+                <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">Layout</p>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={wordWrap} onChange={e => { setWordWrap(e.target.checked); closeAll(); }} className="rounded" />
+                  <span className="text-xs text-gray-700 dark:text-gray-300">Word wrap</span>
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+
         {/* Right side: find + zoom + export */}
         <div className="ml-auto flex items-center gap-0.5" onClick={e => e.stopPropagation()}>
           <TB title="Find & Replace" active={showFind} onClick={() => setShowFind(v => !v)}>
@@ -481,7 +513,8 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
       {/* ═══ PAGE AREA ═══ */}
       <div ref={editorRef} className="flex-1 overflow-auto bg-gray-100 dark:bg-gray-950 py-10 px-4" onClick={closeAll}>
         <div className="transition-all duration-150 mx-auto" style={{ width: zoom === 100 ? "816px" : `${zoom / 100 * 816}px`, maxWidth: "95vw", minWidth: "320px" }}>
-          <div className="bg-white dark:bg-[#1e2535] shadow-lg rounded-sm border border-gray-200 dark:border-gray-700 px-16 py-14 min-h-[1056px]">
+          <div className="shadow-lg rounded-sm border border-gray-200 dark:border-gray-700 px-16 py-14 min-h-[1056px]"
+            style={{ background: pageColor, whiteSpace: wordWrap ? "normal" : "nowrap" }}>
             <div className="select-text">
               <EditorContent editor={editor} />
             </div>
