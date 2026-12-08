@@ -1,11 +1,29 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import { Download, Undo2, Redo2, Plus, RotateCw, ChevronLeft, ChevronRight, Trash2, FilePenLine, Loader2, ShieldCheck } from "lucide-react";
+import { Download, Undo2, Redo2, Plus, RotateCw, ChevronLeft, ChevronRight, Trash2, FilePenLine, Loader2, ShieldCheck, Bold, Italic, Underline, AlignLeft, AlignCenter, AlignRight, BringToFront, SendToBack, Layers, FileText, Image as ImageLucide, Scissors } from "lucide-react";
 import { buildEditorPdf, openEditorPdf, paintPage, movePage, removePage, screenPoint, selectPageRange, MAX_EDITOR_PAGES, type EditorPage, type Edit, type TextRegion, type FormRegion } from "@/lib/pdf-editor";
 
 type Tool = "select" | "replace" | "text" | "highlight" | "draw" | "signature" | "cover" | "image" | "forms";
-const tools: [Tool, string][] = [["select","Select"],["replace","Edit text"],["text","Add text"],["highlight","Highlight"],["draw","Draw"],["signature","Signature"],["cover","Cover area"],["image","Add image"],["forms","Fill forms"]];
+const EDITING_TOOLS: [Tool, string, string][] = [
+  ["select","Select","✦"],
+  ["replace","Edit text","T"],
+  ["text","Add text","Aa"],
+  ["highlight","Highlight","▭"],
+  ["draw","Draw","✏"],
+  ["signature","Signature","✍"],
+  ["cover","Cover area","▪"],
+  ["image","Add image","🖼"],
+  ["forms","Fill forms","☑"],
+];
 const button = "inline-flex items-center justify-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm hover:bg-muted disabled:opacity-40";
 const inputClass = "w-full rounded-md border border-border bg-background px-3 py-2 text-sm";
+function SideSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="border-b border-border pb-4 mb-4">
+      <p className="text-[9px] font-bold uppercase tracking-widest text-muted-foreground mb-3">{title}</p>
+      {children}
+    </div>
+  );
+}
 
 export function PdfEditor({ storageUrl }: { storageUrl?: string | null }) {
   const [pages,setPages] = useState<EditorPage[]>([]);
@@ -241,24 +259,233 @@ export function PdfEditor({ storageUrl }: { storageUrl?: string | null }) {
           </div>
           <p className="text-xs text-muted-foreground">{tool==="replace"?"Click an outlined text region, change its text, size, bold or italic, then Apply changes.":tool==="forms"?"Click an outlined form field to fill it. For checkboxes, enter ✓ or leave blank.":tool==="select"?"Click outlined text to format it, or select an existing edit from the list.":tool==="highlight"||tool==="cover"?"Drag across the area you want to change.":tool==="draw"?"Draw directly on the page. Use this for handwritten signatures too.":tool==="image"?image?"Click the page to place your image, then adjust its size.":"Choose an image, then click the page to place it.":"Click the page to place text, then adjust it in the panel."}</p>
         </div>
-        <aside className="space-y-5 rounded-lg border border-border bg-card p-4">
-          <div><h2 className="mb-3 text-xs font-medium uppercase tracking-wider text-muted-foreground">Editing tools</h2><div className="grid grid-cols-2 gap-2">{tools.map(([id,label])=><button key={id} disabled={!!busy} aria-pressed={tool===id} className={`${button} ${tool===id?"border-primary bg-primary text-primary-foreground hover:bg-primary/90":""}`} onClick={()=>{setTool(id);setDraft(null);setActive("");if(id==="image"&&!image)imageInput.current?.click();}}>{label}</button>)}</div></div>
-          {tool==="replace" && <div className="space-y-2"><p className="text-xs text-muted-foreground">{current.texts.length?`${current.texts.length} text regions found.`:"This looks like a scan. Recognize its text first."} Recognition can make mistakes; review every correction.</p><label className="block text-xs">Recognition language<select aria-label="Recognition language" className={`${inputClass} mt-1`} value={language} onChange={e=>setLanguage(e.target.value)}><option value="eng">English</option><option value="fra">French</option><option value="spa">Spanish</option><option value="deu">German</option><option value="por">Portuguese</option><option value="ara">Arabic</option></select></label><button className={`${button} w-full`} disabled={!!busy} onClick={()=>void recognize()}>Recognize scanned text</button></div>}
-          {tool==="forms" && <p className="text-xs text-muted-foreground">{current.forms.length?`${current.forms.length} supported fields found. Filled values are saved as visible page content.`:"No supported form fields found. Use Add text to fill printed forms."}</p>}
-          {(tool==="text"||tool==="replace"||tool==="signature"||tool==="forms"||selectedEdit) && <label className="block text-xs">Text / field value<textarea aria-label="Text / field value" className={`${inputClass} mt-1 min-h-20`} value={text} onChange={e=>setText(e.target.value)}/></label>}
-          <div className="grid grid-cols-2 gap-3"><label className="text-xs">Size<input aria-label="Text or drawing size" type="number" min={2} max={200} value={size} className={`${inputClass} mt-1`} onChange={e=>setSize(Math.min(200,Math.max(2,Number(e.target.value))))}/></label><label className="text-xs">Ink color<input type="color" aria-label="Ink color" value={color} className="mt-1 h-10 w-full rounded border border-border" onChange={e=>setColor(e.target.value)}/></label></div>
-          <label className="block text-xs">Font<select aria-label="Text font" className={`${inputClass} mt-1`} value={font} onChange={e=>setFont(e.target.value)}><option value="sans-serif">Sans serif</option><option value="serif">Serif</option><option value="monospace">Monospace</option><option value="cursive">Handwritten</option>{!["sans-serif","serif","monospace","cursive"].includes(font)&&<option value={font}>Original font family</option>}</select></label>
-          {(tool==="text"||tool==="replace"||tool==="signature"||tool==="forms"||["text","replace","signature"].includes(selectedEdit?.kind??"")) && <div className="space-y-2"><p className="text-xs">Text style</p><div className="grid grid-cols-2 gap-2"><button className={`${button} font-bold ${bold?"border-primary bg-primary text-primary-foreground hover:bg-primary/90":""}`} aria-pressed={bold} disabled={!!busy} onClick={()=>setBold(v=>!v)}>Bold</button><button className={`${button} italic ${italic?"border-primary bg-primary text-primary-foreground hover:bg-primary/90":""}`} aria-pressed={italic} disabled={!!busy} onClick={()=>setItalic(v=>!v)}>Italic</button></div><p className="text-xs text-muted-foreground">Formatting applies to the selected text region. Larger text can extend beyond its old area; review the page before applying.</p></div>}
-          <label className="block text-xs">Cover / replacement background<input type="color" aria-label="Replacement background" value={background} className="mt-1 h-8 w-full rounded border border-border" onChange={e=>setBackground(e.target.value)}/></label>
-          {tool==="image"&&<div className="space-y-2"><button className={`${button} w-full`} onClick={()=>imageInput.current?.click()}>Choose another image</button><p className="text-xs text-muted-foreground">To replace an existing picture, cover its area first, then place your new image.</p></div>}
-          <div className="space-y-2 border-t border-border pt-4"><label className="block text-xs">Split / extract page range<input aria-label="Split page range" value={range} placeholder="1-3,5" className={`${inputClass} mt-1`} onChange={e=>setRange(e.target.value)}/></label><button className={`${button} w-full`} disabled={!!busy || !!draft} onClick={()=>void prepare(false,true)}>Prepare selected pages</button></div>
-          {(selectedEdit||draft) && <div className="space-y-3 border-t border-border pt-4">
-            <p className="text-xs font-medium">Selected {draft?.kind??selectedEdit?.kind}</p>
-            <div className="grid grid-cols-2 gap-2">{(["x","y","width","height"] as const).map(key=><label key={key} className="text-xs capitalize">{key}<input aria-label={`Edit ${key}`} type="number" className={`${inputClass} mt-1`} value={(draft??selectedEdit)?.[key]??0} onChange={e=>{const edit=draft??selectedEdit;if(edit)setDraft({...edit,[key]:Math.max(key==="width"||key==="height"?1:0,Number(e.target.value))});}}/></label>)}</div>
-            <button className={`${button} w-full border-primary bg-primary text-primary-foreground hover:bg-primary/90`} disabled={!!busy} onClick={()=>{const edit=draft??selectedEdit;if(edit){addEdit({...edit,text,size,color:edit.kind==="highlight"?edit.color:color,background,font,bold,italic,image:edit.kind==="image"?image:edit.image});setDraft(null);}}}>Apply changes</button>
-            <button className={`${button} w-full`} onClick={()=>{if(selectedEdit)patchPage({edits:current.edits.filter(e=>e.id!==selectedEdit.id)});setDraft(null);setActive("");}}>Remove selected edit</button>
-          </div>}
-          {!!current.edits.length && <div className="border-t border-border pt-4"><h2 className="mb-2 text-xs font-medium uppercase text-muted-foreground">Edits on this page</h2><div className="max-h-48 space-y-1 overflow-auto">{current.edits.map((e,i)=><button key={e.id} className={`block w-full truncate rounded px-2 py-2 text-left text-xs ${active===e.id?"bg-muted":"hover:bg-muted"}`} onClick={()=>{chooseEdit(e);setDraft(e);}}>{i+1}. {e.kind}{e.text&&e.kind!=="image"?` · ${e.text}`:""}</button>)}</div></div>}
+        {/* Acrobat-style right panel */}
+        <aside className="rounded-lg border border-border bg-card p-4 overflow-y-auto max-h-[850px]">
+
+          {/* EDITING TOOLS */}
+          <SideSection title="Editing Tools">
+            <div className="grid grid-cols-3 gap-1.5">
+              {EDITING_TOOLS.map(([id, label, icon]) => (
+                <button key={id} disabled={!!busy} aria-pressed={tool === id}
+                  className={`flex flex-col items-center gap-1 rounded-md border py-2 px-1 text-[10px] font-medium transition-colors ${tool === id ? "border-primary bg-primary text-primary-foreground" : "border-border bg-background hover:bg-muted"}`}
+                  onClick={() => { setTool(id); setDraft(null); setActive(""); if (id === "image" && !image) imageInput.current?.click(); }}>
+                  <span className="text-base leading-none">{icon}</span>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </SideSection>
+
+          {/* FORMAT TEXT */}
+          <SideSection title="Format Text">
+            {/* Font family */}
+            <label className="block text-xs mb-2">
+              <span className="text-muted-foreground block mb-1">Font family</span>
+              <select aria-label="Text font" className={inputClass} value={font} onChange={e => setFont(e.target.value)}>
+                <option value="sans-serif">Sans Serif</option>
+                <option value="serif">Serif</option>
+                <option value="monospace">Monospace</option>
+                <option value="cursive">Handwritten / Cursive</option>
+                <option value="Arial, sans-serif">Arial</option>
+                <option value="Georgia, serif">Georgia</option>
+                <option value="'Times New Roman', serif">Times New Roman</option>
+                <option value="'Courier New', monospace">Courier New</option>
+                <option value="Verdana, sans-serif">Verdana</option>
+                {!["sans-serif","serif","monospace","cursive","Arial, sans-serif","Georgia, serif","'Times New Roman', serif","'Courier New', monospace","Verdana, sans-serif"].includes(font) && <option value={font}>Original font family</option>}
+              </select>
+            </label>
+
+            {/* Size + color row */}
+            <div className="grid grid-cols-2 gap-2 mb-2">
+              <label className="text-xs">
+                <span className="text-muted-foreground block mb-1">Size (pt)</span>
+                <input aria-label="Text or drawing size" type="number" min={2} max={200} value={size}
+                  className={inputClass} onChange={e => setSize(Math.min(200, Math.max(2, Number(e.target.value))))} />
+              </label>
+              <label className="text-xs">
+                <span className="text-muted-foreground block mb-1">Ink color</span>
+                <input type="color" aria-label="Ink color" value={color}
+                  className="mt-1 h-9 w-full rounded border border-border cursor-pointer" onChange={e => setColor(e.target.value)} />
+              </label>
+            </div>
+
+            {/* Bold / Italic / Underline row */}
+            {(tool === "text" || tool === "replace" || tool === "signature" || tool === "forms" || ["text", "replace", "signature"].includes(selectedEdit?.kind ?? "")) && (
+              <div className="mb-2">
+                <span className="text-muted-foreground text-xs block mb-1">Text style</span>
+                <div className="flex gap-1.5">
+                  <button aria-pressed={bold} disabled={!!busy}
+                    className={`flex-1 inline-flex items-center justify-center gap-1 rounded-md border py-1.5 text-sm font-bold transition-colors ${bold ? "border-primary bg-primary text-primary-foreground" : "border-border hover:bg-muted"}`}
+                    onClick={() => setBold(v => !v)}>
+                    <Bold className="h-3.5 w-3.5" /> B
+                  </button>
+                  <button aria-pressed={italic} disabled={!!busy}
+                    className={`flex-1 inline-flex items-center justify-center gap-1 rounded-md border py-1.5 text-sm italic transition-colors ${italic ? "border-primary bg-primary text-primary-foreground" : "border-border hover:bg-muted"}`}
+                    onClick={() => setItalic(v => !v)}>
+                    <Italic className="h-3.5 w-3.5" /> I
+                  </button>
+                  <button disabled aria-label="Underline (text layer only)"
+                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border py-1.5 text-sm border-border opacity-40 cursor-not-allowed underline">
+                    <Underline className="h-3.5 w-3.5" /> U
+                  </button>
+                </div>
+                <p className="text-[10px] text-muted-foreground mt-1.5">Applies to placed text. Larger text may extend beyond its area.</p>
+              </div>
+            )}
+
+            {/* Alignment row */}
+            {(tool === "text" || tool === "replace" || (selectedEdit?.kind === "text" || selectedEdit?.kind === "replace")) && (
+              <div className="mb-2">
+                <span className="text-muted-foreground text-xs block mb-1">Alignment</span>
+                <div className="flex gap-1">
+                  <button className={`${button} flex-1 py-1.5`} title="Align left" disabled={!!busy}><AlignLeft className="h-4 w-4" /></button>
+                  <button className={`${button} flex-1 py-1.5`} title="Center" disabled={!!busy}><AlignCenter className="h-4 w-4" /></button>
+                  <button className={`${button} flex-1 py-1.5`} title="Align right" disabled={!!busy}><AlignRight className="h-4 w-4" /></button>
+                </div>
+              </div>
+            )}
+
+            {/* Cover/background color */}
+            <label className="block text-xs mb-2">
+              <span className="text-muted-foreground block mb-1">Background / cover color</span>
+              <input type="color" aria-label="Replacement background" value={background}
+                className="h-8 w-full rounded border border-border cursor-pointer" onChange={e => setBackground(e.target.value)} />
+            </label>
+
+            {/* Text / field value */}
+            {(tool === "text" || tool === "replace" || tool === "signature" || tool === "forms" || selectedEdit) && (
+              <label className="block text-xs">
+                <span className="text-muted-foreground block mb-1">Text / field value</span>
+                <textarea aria-label="Text / field value" className={`${inputClass} min-h-16`} value={text} onChange={e => setText(e.target.value)} />
+              </label>
+            )}
+          </SideSection>
+
+          {/* ADJUST OBJECTS */}
+          <SideSection title="Adjust Objects">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button className={`${button} gap-1 text-xs`} title="Bring to front" disabled={!selectedEdit || !!busy}
+                onClick={() => { if (selectedEdit) patchPage({ edits: [...current.edits.filter(e => e.id !== selectedEdit.id), selectedEdit] }); }}>
+                <BringToFront className="h-3.5 w-3.5" /> Bring front
+              </button>
+              <button className={`${button} gap-1 text-xs`} title="Send to back" disabled={!selectedEdit || !!busy}
+                onClick={() => { if (selectedEdit) patchPage({ edits: [selectedEdit, ...current.edits.filter(e => e.id !== selectedEdit.id)] }); }}>
+                <SendToBack className="h-3.5 w-3.5" /> Send back
+              </button>
+            </div>
+            {(selectedEdit || draft) && (
+              <div className="mt-3 space-y-2">
+                <p className="text-xs font-medium text-muted-foreground">Position &amp; size — {draft?.kind ?? selectedEdit?.kind}</p>
+                <div className="grid grid-cols-2 gap-2">
+                  {(["x", "y", "width", "height"] as const).map(key => (
+                    <label key={key} className="text-xs capitalize">
+                      {key}
+                      <input aria-label={`Edit ${key}`} type="number" className={`${inputClass} mt-1`}
+                        value={(draft ?? selectedEdit)?.[key] ?? 0}
+                        onChange={e => { const edit = draft ?? selectedEdit; if (edit) setDraft({ ...edit, [key]: Math.max(key === "width" || key === "height" ? 1 : 0, Number(e.target.value)) }); }} />
+                    </label>
+                  ))}
+                </div>
+                <button className={`${button} w-full border-primary bg-primary text-primary-foreground hover:bg-primary/90`} disabled={!!busy}
+                  onClick={() => { const edit = draft ?? selectedEdit; if (edit) { addEdit({ ...edit, text, size, color: edit.kind === "highlight" ? edit.color : color, background, font, bold, italic, image: edit.kind === "image" ? image : edit.image }); setDraft(null); } }}>
+                  Apply changes
+                </button>
+                <button className={`${button} w-full`}
+                  onClick={() => { if (selectedEdit) patchPage({ edits: current.edits.filter(e => e.id !== selectedEdit.id) }); setDraft(null); setActive(""); }}>
+                  Remove this edit
+                </button>
+              </div>
+            )}
+          </SideSection>
+
+          {/* ADD CONTENT */}
+          <SideSection title="Add Content">
+            <div className="space-y-1.5">
+              <button className={`${button} w-full justify-start gap-2 text-xs`}
+                onClick={() => { setTool("text"); setDraft(null); setActive(""); }}>
+                <FileText className="h-3.5 w-3.5 text-blue-500" /> Text box
+              </button>
+              <button className={`${button} w-full justify-start gap-2 text-xs`}
+                onClick={() => { setTool("image"); setDraft(null); setActive(""); if (!image) imageInput.current?.click(); }}>
+                <ImageLucide className="h-3.5 w-3.5 text-green-500" /> Image
+              </button>
+              <button className={`${button} w-full justify-start gap-2 text-xs`}
+                onClick={() => { setTool("signature"); setDraft(null); setActive(""); }}>
+                <span className="text-purple-500 text-sm font-bold italic">✍</span> Signature
+              </button>
+              {tool === "image" && image && (
+                <button className={`${button} w-full text-xs`} onClick={() => imageInput.current?.click()}>Choose another image</button>
+              )}
+            </div>
+          </SideSection>
+
+          {/* OCR (for replace tool) */}
+          {tool === "replace" && (
+            <SideSection title="Text Recognition (OCR)">
+              <p className="text-xs text-muted-foreground mb-2">
+                {current.texts.length ? `${current.texts.length} text regions found.` : "Looks like a scan — recognize text first."}
+              </p>
+              <label className="block text-xs mb-2">
+                Language
+                <select aria-label="Recognition language" className={`${inputClass} mt-1`} value={language} onChange={e => setLanguage(e.target.value)}>
+                  <option value="eng">English</option>
+                  <option value="fra">French</option>
+                  <option value="spa">Spanish</option>
+                  <option value="deu">German</option>
+                  <option value="por">Portuguese</option>
+                  <option value="ara">Arabic</option>
+                </select>
+              </label>
+              <button className={`${button} w-full`} disabled={!!busy} onClick={() => void recognize()}>
+                Recognize scanned text
+              </button>
+            </SideSection>
+          )}
+
+          {/* FORMS info */}
+          {tool === "forms" && (
+            <SideSection title="Form Fields">
+              <p className="text-xs text-muted-foreground">
+                {current.forms.length ? `${current.forms.length} form fields found. Click a field to fill it.` : "No form fields found. Use Add text to fill printed forms."}
+              </p>
+            </SideSection>
+          )}
+
+          {/* OTHER OPTIONS */}
+          <SideSection title="Other Options">
+            <div className="space-y-1.5">
+              <button className={`${button} w-full justify-start gap-2 text-xs`} disabled={!!busy || !!draft}
+                onClick={() => void prepare(true)}>
+                <Scissors className="h-3.5 w-3.5 text-orange-500" /> Extract this page
+              </button>
+              <div>
+                <label className="text-[10px] text-muted-foreground block mb-1">Page range (e.g. 1-3,5)</label>
+                <input aria-label="Split page range" value={range} placeholder="1-3,5" className={`${inputClass} mb-1.5`} onChange={e => setRange(e.target.value)} />
+                <button className={`${button} w-full justify-start gap-2 text-xs`} disabled={!!busy || !!draft}
+                  onClick={() => void prepare(false, true)}>
+                  <Layers className="h-3.5 w-3.5 text-blue-500" /> Prepare selected pages
+                </button>
+              </div>
+              <button className={`${button} w-full justify-start gap-2 text-xs`} disabled={!!busy} onClick={() => pdfInput.current?.click()}>
+                <Plus className="h-3.5 w-3.5 text-green-500" /> Combine / merge files
+              </button>
+            </div>
+          </SideSection>
+
+          {/* Edits list */}
+          {!!current.edits.length && (
+            <SideSection title={`Edits on Page (${current.edits.length})`}>
+              <div className="max-h-48 space-y-1 overflow-auto">
+                {current.edits.map((e, i) => (
+                  <button key={e.id}
+                    className={`block w-full truncate rounded px-2 py-2 text-left text-xs transition-colors ${active === e.id ? "bg-primary/10 text-primary" : "hover:bg-muted"}`}
+                    onClick={() => { chooseEdit(e); setDraft(e); }}>
+                    {i + 1}. <span className="font-medium">{e.kind}</span>{e.text && e.kind !== "image" ? ` · ${e.text.slice(0, 30)}` : ""}
+                  </button>
+                ))}
+              </div>
+            </SideSection>
+          )}
         </aside>
       </div>
     </>}
