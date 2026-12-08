@@ -1,39 +1,51 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type * as pdfjsLib from "pdfjs-dist";
 import {
   ChevronLeft, ChevronRight, ZoomIn, ZoomOut, RotateCw, Download, FileText,
   Image as ImageIcon, Type, Pen, Highlighter, Square, Circle, Minus, MoveRight,
-  Maximize2, Search, Scissors, Copy, Trash2, Bold, Italic, MousePointer,
-  ScanText, Layers, Settings, Undo2, Redo2, Save, X, Loader2, ArrowUp,
-  ArrowDown, Droplet, Hash, FilePlus, Check, Eraser,
+  Search, Scissors, Copy, Trash2, Bold, Italic, MousePointer, ScanText, Layers,
+  Settings, Undo2, Redo2, Save, X, Loader2, ArrowUp, ArrowDown, Droplet, Hash,
+  FilePlus, Check, Eraser, StickyNote, Stamp, Link2, PenLine, EyeOff, Crop,
+  Gauge, FileImage, Moon, Sun, MoveUp, MoveDown, Lock, Wrench, MoveHorizontal,
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
-  type PdfObj, openPdf, renderThumbnails, extractAllText, searchPages, type SearchHit,
-  pageToDataUrl, ocrPage, rotatePage, duplicatePage, deletePage, movePage,
-  extractPages, mergePdfs, addPageNumbers, addWatermark, bakeObjects,
-  downloadBytes, downloadText, parsePageRange, hexToRgb,
+  type PdfObj, PdfOpenError, openPdf, repairPdf, renderThumbnails, extractAllText,
+  searchPages, type SearchHit, pageToDataUrl, pageToBlob, downloadBlob, ocrPage,
+  rotatePage, duplicatePage, deletePage, movePage, extractPages, mergePdfs,
+  addPageNumbers, addWatermark, cropPages, resetCrop, optimisePdf, bakeObjects,
+  downloadBytes, downloadText, parsePageRange,
 } from "@/lib/pdf-tools";
 
-type Tool = "select" | "text" | "draw" | "highlight" | "rect" | "circle" | "line" | "arrow" | "image" | "eraser";
+type Tool =
+  | "select" | "text" | "draw" | "highlight" | "rect" | "circle" | "line" | "arrow"
+  | "image" | "note" | "stamp" | "link" | "redact" | "signature" | "eraser";
 type SidePanel = "tools" | "pages" | "search";
+type Modal = "split" | "watermark" | "numbers" | "crop" | "images" | "signature" | "password" | null;
 
 const TOOLS: { id: Tool; icon: React.ReactNode; label: string }[] = [
   { id: "select", icon: <MousePointer className="h-4 w-4" />, label: "Select" },
   { id: "text", icon: <Type className="h-4 w-4" />, label: "Text" },
   { id: "draw", icon: <Pen className="h-4 w-4" />, label: "Draw" },
   { id: "highlight", icon: <Highlighter className="h-4 w-4" />, label: "Highlight" },
-  { id: "rect", icon: <Square className="h-4 w-4" />, label: "Rectangle" },
+  { id: "note", icon: <StickyNote className="h-4 w-4" />, label: "Note" },
+  { id: "stamp", icon: <Stamp className="h-4 w-4" />, label: "Stamp" },
+  { id: "signature", icon: <PenLine className="h-4 w-4" />, label: "Sign" },
+  { id: "link", icon: <Link2 className="h-4 w-4" />, label: "Link" },
+  { id: "rect", icon: <Square className="h-4 w-4" />, label: "Box" },
   { id: "circle", icon: <Circle className="h-4 w-4" />, label: "Ellipse" },
   { id: "line", icon: <Minus className="h-4 w-4" />, label: "Line" },
   { id: "arrow", icon: <MoveRight className="h-4 w-4" />, label: "Arrow" },
   { id: "image", icon: <ImageIcon className="h-4 w-4" />, label: "Image" },
+  { id: "redact", icon: <EyeOff className="h-4 w-4" />, label: "Redact" },
   { id: "eraser", icon: <Eraser className="h-4 w-4" />, label: "Erase" },
 ];
 
+const DRAG_TOOLS = new Set<Tool>(["draw", "highlight", "rect", "circle", "line", "arrow", "link", "redact"]);
 const SWATCHES = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#3b82f6", "#8b5cf6", "#ec4899", "#000000"];
 const HL_SWATCHES = ["#fef08a", "#86efac", "#93c5fd", "#f9a8d4", "#fca5a5", "#c4b5fd"];
+const STAMPS = ["APPROVED", "DRAFT", "CONFIDENTIAL", "REVIEWED", "URGENT", "PAID", "VOID", "COPY"];
 const OCR_LANGS = [
   { code: "eng", label: "English" }, { code: "fra", label: "French" },
   { code: "spa", label: "Spanish" }, { code: "deu", label: "German" },
@@ -43,26 +55,29 @@ const OCR_LANGS = [
 ];
 
 interface Props {
-  storageUrl: string | null;
+  load: (() => Promise<Uint8Array>) | null;
   fileName?: string;
   onSaveBytes?: (bytes: Uint8Array) => Promise<void>;
 }
 
-export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Props) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const pageWrapRef = useRef<HTMLDivElement>(null);
+export function PdfEditor({ load, fileName = "document", onSaveBytes }: Props) {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const mergeInputRef = useRef<HTMLInputElement>(null);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
-  const [pageCount, setPageCount] = useState(0);
+  const [sizes, setSizes] = useState<{ w: number; h: number }[]>([]);
   const [page, setPage] = useState(1);
-  const [scale, setScale] = useState(1.2);
-  const [pageSize, setPageSize] = useState({ w: 612, h: 792 });
-  const [loading, setLoading] = useState(false);
+  const [scale, setScale] = useState(1.1);
+  const [fit, setFit] = useState<"none" | "width" | "page">("none");
+  const [night, setNight] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [fatal, setFatal] = useState<PdfOpenError | null>(null);
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [thumbs, setThumbs] = useState<string[]>([]);
+  const [visible, setVisible] = useState<Set<number>>(new Set([1]));
 
   const [tool, setTool] = useState<Tool>("select");
   const [panel, setPanel] = useState<SidePanel>("tools");
@@ -78,10 +93,12 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
   const [fontSize, setFontSize] = useState(14);
   const [bold, setBold] = useState(false);
   const [italic, setItalic] = useState(false);
+  const [stampText, setStampText] = useState("APPROVED");
+  const [signature, setSignature] = useState<string | null>(() => localStorage.getItem("resurect-signature"));
 
   const draft = useRef<PdfObj | null>(null);
   const dragRef = useRef<{ id: string; dx: number; dy: number; resize?: boolean } | null>(null);
-  const [, forceDraw] = useState(0);
+  const [tick, setTick] = useState(0);
 
   const [pageTexts, setPageTexts] = useState<string[] | null>(null);
   const [query, setQuery] = useState("");
@@ -89,120 +106,103 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
   const [result, setResult] = useState<{ title: string; text: string } | null>(null);
   const [ocrLang, setOcrLang] = useState("eng");
   const [ocrPct, setOcrPct] = useState(0);
-  const [modal, setModal] = useState<"split" | "watermark" | "numbers" | null>(null);
+  const [modal, setModal] = useState<Modal>(null);
   const [splitRange, setSplitRange] = useState("");
   const [wmText, setWmText] = useState("CONFIDENTIAL");
   const [wmColor, setWmColor] = useState("#ef4444");
   const [wmOpacity, setWmOpacity] = useState(0.18);
   const [numPos, setNumPos] = useState<"bottom-center" | "bottom-right" | "top-right">("bottom-center");
+  const [crop, setCrop] = useState({ top: 0, right: 0, bottom: 0, left: 0, all: true });
+  const [imgFmt, setImgFmt] = useState<"image/png" | "image/jpeg">("image/png");
+  const [imgDpi, setImgDpi] = useState(2);
+  const [imgRange, setImgRange] = useState("");
 
-  /* ───────────────────── loading ───────────────────── */
+  const pageCount = sizes.length;
 
-  const loadBytes = useCallback(async (next: Uint8Array, keepPage = true) => {
-    const doc = await openPdf(next);
+  /* ───────────── loading ───────────── */
+
+  const adopt = useCallback(async (next: Uint8Array, pw?: string, keepPage = true) => {
+    const doc = await openPdf(next, pw);
+    const dims: { w: number; h: number }[] = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+      const vp = (await doc.getPage(i)).getViewport({ scale: 1 });
+      dims.push({ w: vp.width, h: vp.height });
+    }
     setBytes(next.slice());
     setPdfDoc(doc);
-    setPageCount(doc.numPages);
+    setSizes(dims);
     setPageTexts(null);
+    setFatal(null);
     setPage((p) => (keepPage ? Math.min(p, doc.numPages) : 1));
     void renderThumbnails(doc).then(setThumbs);
     return doc;
   }, []);
 
-  useEffect(() => {
-    if (!storageUrl) return;
+  const start = useCallback(async (pw?: string) => {
+    if (!load) return;
     setLoading(true);
-    fetch(storageUrl)
-      .then((r) => r.arrayBuffer())
-      .then((buf) => loadBytes(new Uint8Array(buf), false))
-      .catch(() => toast.error("Could not load this PDF"))
-      .finally(() => setLoading(false));
-  }, [storageUrl, loadBytes]);
-
-  /* ───────────────────── canvas rendering ───────────────────── */
-
-  const paint = useCallback(async () => {
-    if (!pdfDoc || !canvasRef.current) return;
-    const p = await pdfDoc.getPage(page);
-    const vp = p.getViewport({ scale });
-    const base = p.getViewport({ scale: 1 });
-    setPageSize({ w: base.width, h: base.height });
-    const canvas = canvasRef.current;
-    canvas.width = Math.ceil(vp.width);
-    canvas.height = Math.ceil(vp.height);
-    const ctx = canvas.getContext("2d")!;
-    await p.render({ canvasContext: ctx, canvas, viewport: vp }).promise;
-
-    const all = draft.current ? [...objs, draft.current] : objs;
-    for (const o of all.filter((x) => x.page === page)) {
-      ctx.save();
-      ctx.strokeStyle = o.color;
-      ctx.fillStyle = o.color;
-      ctx.lineWidth = (o.strokeWidth ?? 2) * scale;
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
-      const X = o.x * scale, Y = o.y * scale, W = o.w * scale, Hh = o.h * scale;
-      switch (o.kind) {
-        case "highlight":
-          ctx.globalAlpha = o.opacity ?? 0.35;
-          ctx.fillRect(X, Y, W, Hh);
-          break;
-        case "rect":
-          ctx.strokeRect(X, Y, W, Hh);
-          break;
-        case "circle":
-          ctx.beginPath();
-          ctx.ellipse(X + W / 2, Y + Hh / 2, Math.abs(W / 2), Math.abs(Hh / 2), 0, 0, Math.PI * 2);
-          ctx.stroke();
-          break;
-        case "line":
-          ctx.beginPath();
-          ctx.moveTo(X, Y);
-          ctx.lineTo(X + W, Y + Hh);
-          ctx.stroke();
-          break;
-        case "arrow": {
-          const x2 = X + W, y2 = Y + Hh;
-          ctx.beginPath();
-          ctx.moveTo(X, Y);
-          ctx.lineTo(x2, y2);
-          ctx.stroke();
-          const a = Math.atan2(y2 - Y, x2 - X);
-          const head = (10 + (o.strokeWidth ?? 2) * 2) * scale;
-          ctx.beginPath();
-          ctx.moveTo(x2, y2);
-          ctx.lineTo(x2 - head * Math.cos(a - Math.PI / 7), y2 - head * Math.sin(a - Math.PI / 7));
-          ctx.moveTo(x2, y2);
-          ctx.lineTo(x2 - head * Math.cos(a + Math.PI / 7), y2 - head * Math.sin(a + Math.PI / 7));
-          ctx.stroke();
-          break;
-        }
-        case "stroke":
-          if (!o.points || o.points.length < 2) break;
-          ctx.beginPath();
-          ctx.moveTo(o.points[0].x * scale, o.points[0].y * scale);
-          o.points.slice(1).forEach((pt) => ctx.lineTo(pt.x * scale, pt.y * scale));
-          ctx.stroke();
-          break;
-      }
-      if (o.id === selected && o.kind !== "text" && o.kind !== "image") {
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = "#2563eb";
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 3]);
-        const bx = Math.min(X, X + W) - 4, by = Math.min(Y, Y + Hh) - 4;
-        ctx.strokeRect(bx, by, Math.abs(W) + 8, Math.abs(Hh) + 8);
-      }
-      ctx.restore();
+    try {
+      await adopt(await load(), pw, false);
+    } catch (e) {
+      const err = e instanceof PdfOpenError ? e : new PdfOpenError((e as Error).message, "unknown");
+      setFatal(err);
+      if (err.reason === "password" || err.reason === "wrong-password") setModal("password");
+    } finally {
+      setLoading(false);
     }
-  }, [pdfDoc, page, scale, objs, selected]);
+  }, [load, adopt]);
 
-  useEffect(() => { void paint(); }, [paint]);
+  useEffect(() => { void start(); }, [start]);
 
-  /* ───────────────────── object helpers ───────────────────── */
+  const tryRepair = () => run("Repairing", async () => {
+    if (!load) return;
+    const raw = await load();
+    await adopt(await repairPdf(raw), undefined, false);
+    toast.success("File repaired and opened");
+  });
+
+  /* ───────────── which pages are on screen ───────────── */
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root || !pageCount) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        setVisible((prev) => {
+          const next = new Set(prev);
+          let top: number | null = null;
+          for (const e of entries) {
+            const n = Number((e.target as HTMLElement).dataset.page);
+            if (e.isIntersecting) { next.add(n); if (top === null || n < top) top = n; }
+            else next.delete(n);
+          }
+          if (top !== null) setPage(top);
+          return next;
+        });
+      },
+      { root, rootMargin: "400px 0px" }
+    );
+    root.querySelectorAll("[data-page]").forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, [pageCount]);
+
+  // Fit-to-width / fit-to-page recalculation
+  useEffect(() => {
+    if (fit === "none" || !sizes.length || !scrollRef.current) return;
+    const box = scrollRef.current.getBoundingClientRect();
+    const { w, h } = sizes[Math.min(page, sizes.length) - 1];
+    setScale(fit === "width" ? (box.width - 64) / w : Math.min((box.width - 64) / w, (box.height - 64) / h));
+  }, [fit, sizes, page]);
+
+  function goToPage(n: number) {
+    setPage(n);
+    scrollRef.current?.querySelector(`[data-page="${n}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  /* ───────────── object helpers ───────────── */
 
   const commit = useCallback((next: PdfObj[]) => {
-    setPast((p) => [...p.slice(-40), objs]);
+    setPast((p) => [...p.slice(-50), objs]);
     setFuture([]);
     setObjs(next);
     setDirty(true);
@@ -217,6 +217,14 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
     commit(objs.filter((o) => o.id !== id));
     setSelected(null);
   }, [commit, objs]);
+
+  function arrange(dir: "front" | "back") {
+    if (!selected) return;
+    const o = objs.find((v) => v.id === selected);
+    if (!o) return;
+    const rest = objs.filter((v) => v.id !== selected);
+    commit(dir === "front" ? [...rest, o] : [o, ...rest]);
+  }
 
   function undo() {
     if (!past.length) return;
@@ -236,96 +244,93 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
       const t = e.target as HTMLElement;
       if (t.isContentEditable || t.tagName === "INPUT" || t.tagName === "TEXTAREA") return;
       if ((e.key === "Delete" || e.key === "Backspace") && selected) { e.preventDefault(); removeObj(selected); }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
-      if (e.key === "Escape") setSelected(null);
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+      if (e.key === "Escape") { setSelected(null); setTool("select"); }
+      if (e.key === "PageDown") goToPage(Math.min(pageCount, page + 1));
+      if (e.key === "PageUp") goToPage(Math.max(1, page - 1));
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  /* ───────────────────── pointer interaction ───────────────────── */
+  /* ───────────── pointer interaction ───────────── */
 
-  function posOf(e: React.PointerEvent) {
-    const r = (pageWrapRef.current as HTMLElement).getBoundingClientRect();
-    return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale };
-  }
-
-  function hitTest(x: number, y: number) {
+  function hitTest(pageNum: number, x: number, y: number) {
     for (let i = objs.length - 1; i >= 0; i--) {
       const o = objs[i];
-      if (o.page !== page) continue;
-      const x1 = Math.min(o.x, o.x + o.w) - 5, x2 = Math.max(o.x, o.x + o.w) + 5;
-      const y1 = Math.min(o.y, o.y + o.h) - 5, y2 = Math.max(o.y, o.y + o.h) + 5;
+      if (o.page !== pageNum) continue;
       if (o.kind === "stroke" && o.points) {
         if (o.points.some((p) => Math.hypot(p.x - x, p.y - y) < 8)) return o;
         continue;
       }
+      const x1 = Math.min(o.x, o.x + o.w) - 5, x2 = Math.max(o.x, o.x + o.w) + 5;
+      const y1 = Math.min(o.y, o.y + o.h) - 5, y2 = Math.max(o.y, o.y + o.h) + 5;
       if (x >= x1 && x <= x2 && y >= y1 && y <= y2) return o;
     }
     return null;
   }
 
-  function onDown(e: React.PointerEvent) {
-    if (!pdfDoc) return;
-    const { x, y } = posOf(e);
-    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-
+  function onDown(pageNum: number, x: number, y: number) {
     if (tool === "eraser") {
-      const hit = hitTest(x, y);
+      const hit = hitTest(pageNum, x, y);
       if (hit) removeObj(hit.id);
       return;
     }
     if (tool === "select") {
-      const hit = hitTest(x, y);
+      const hit = hitTest(pageNum, x, y);
       setSelected(hit?.id ?? null);
       if (hit) dragRef.current = { id: hit.id, dx: x - hit.x, dy: y - hit.y };
       return;
     }
     if (tool === "image") { imageInputRef.current?.click(); return; }
+    if (tool === "signature") {
+      if (!signature) { setModal("signature"); return; }
+      placeImage(signature, pageNum, x, y, 180);
+      return;
+    }
+    if (tool === "note") {
+      const o: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "note", x, y, w: 18, h: 18, color: "#fde047", text: "" };
+      addObj(o); setSelected(o.id); setTool("select");
+      setTimeout(() => document.getElementById(`note-${o.id}`)?.focus(), 30);
+      return;
+    }
+    if (tool === "stamp") {
+      const o: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "stamp", x, y, w: stampText.length * 15 + 28, h: 40, color, text: stampText, size: 22 };
+      addObj(o); setSelected(o.id); setTool("select");
+      return;
+    }
     if (tool === "text") {
-      const o: PdfObj = {
-        id: crypto.randomUUID(), page, kind: "text", x, y, w: 160, h: fontSize * 1.4,
-        color, text: "", size: fontSize, bold, italic,
-      };
-      addObj(o);
-      setSelected(o.id);
-      setTool("select");
+      const o: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "text", x, y, w: 160, h: fontSize * 1.4, color, text: "", size: fontSize, bold, italic };
+      addObj(o); setSelected(o.id); setTool("select");
       setTimeout(() => document.getElementById(`t-${o.id}`)?.focus(), 30);
       return;
     }
-    const kind = tool === "draw" ? "stroke" : tool === "highlight" ? "highlight" : tool;
+    const kind = tool === "draw" ? "stroke" : tool;
     draft.current = {
-      id: crypto.randomUUID(), page, kind: kind as PdfObj["kind"],
-      x, y, w: 0, h: 0,
-      color: tool === "highlight" ? hlColor : color,
+      id: crypto.randomUUID(), page: pageNum, kind: kind as PdfObj["kind"], x, y, w: 0, h: 0,
+      color: tool === "highlight" ? hlColor : tool === "redact" ? "#000000" : color,
       strokeWidth, opacity: tool === "highlight" ? 0.35 : 1,
       points: tool === "draw" ? [{ x, y }] : undefined,
     };
   }
 
-  function onMove(e: React.PointerEvent) {
-    const { x, y } = posOf(e);
+  function onMove(x: number, y: number) {
     if (dragRef.current) {
       const d = dragRef.current;
       const o = objs.find((v) => v.id === d.id);
       if (!o) return;
-      if (d.resize) updateObj(d.id, { w: Math.max(20, x - o.x), h: Math.max(20, y - o.y) });
+      if (d.resize) updateObj(d.id, { w: Math.max(20, x - o.x), h: Math.max(14, y - o.y) });
       else updateObj(d.id, { x: x - d.dx, y: y - d.dy });
       return;
     }
     if (!draft.current) return;
     if (draft.current.kind === "stroke") draft.current.points!.push({ x, y });
     else { draft.current.w = x - draft.current.x; draft.current.h = y - draft.current.y; }
-    forceDraw((n) => n + 1);
-    void paint();
+    setTick((n) => n + 1);
   }
 
   function onUp() {
-    if (dragRef.current) {
-      dragRef.current = null;
-      setPast((p) => [...p.slice(-40), objs]);
-      return;
-    }
+    if (dragRef.current) { dragRef.current = null; setPast((p) => [...p.slice(-50), objs]); return; }
     const d = draft.current;
     draft.current = null;
     if (!d) return;
@@ -335,10 +340,32 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
       d.x = Math.min(...xs); d.y = Math.min(...ys);
       d.w = Math.max(...xs) - d.x; d.h = Math.max(...ys) - d.y;
     } else if (Math.abs(d.w) < 4 && Math.abs(d.h) < 4) return;
-    if (d.w < 0 && d.kind !== "line" && d.kind !== "arrow") { d.x += d.w; d.w = -d.w; }
-    if (d.h < 0 && d.kind !== "line" && d.kind !== "arrow") { d.y += d.h; d.h = -d.h; }
+    if (d.kind !== "line" && d.kind !== "arrow") {
+      if (d.w < 0) { d.x += d.w; d.w = -d.w; }
+      if (d.h < 0) { d.y += d.h; d.h = -d.h; }
+    }
+    if (d.kind === "link") {
+      const url = window.prompt("Link to which address?", "https://");
+      if (!url || url === "https://") return;
+      d.href = url;
+      d.color = "#2563eb";
+    }
     addObj(d);
     setSelected(d.id);
+    setTool("select");
+  }
+
+  function placeImage(dataUrl: string, pageNum: number, x: number, y: number, maxW = 260) {
+    const img = new window.Image();
+    img.onload = () => {
+      const r = Math.min(maxW / img.width, maxW / img.height, 1);
+      const o: PdfObj = {
+        id: crypto.randomUUID(), page: pageNum, kind: "image",
+        x, y, w: img.width * r, h: img.height * r, color: "#000", dataUrl,
+      };
+      addObj(o); setSelected(o.id); setTool("select");
+    };
+    img.src = dataUrl;
   }
 
   function onImagePicked(e: React.ChangeEvent<HTMLInputElement>) {
@@ -347,26 +374,11 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
     if (!file) return;
     if (!/^image\/(png|jpe?g)$/.test(file.type)) { toast.error("Use a PNG or JPEG image"); return; }
     const reader = new FileReader();
-    reader.onload = () => {
-      const img = new window.Image();
-      img.onload = () => {
-        const max = 260;
-        const ratio = Math.min(max / img.width, max / img.height, 1);
-        const o: PdfObj = {
-          id: crypto.randomUUID(), page, kind: "image",
-          x: 60, y: 60, w: img.width * ratio, h: img.height * ratio,
-          color: "#000000", dataUrl: reader.result as string,
-        };
-        addObj(o);
-        setSelected(o.id);
-        setTool("select");
-      };
-      img.src = reader.result as string;
-    };
+    reader.onload = () => placeImage(reader.result as string, page, 60, 60);
     reader.readAsDataURL(file);
   }
 
-  /* ───────────────────── document operations ───────────────────── */
+  /* ───────────── document operations ───────────── */
 
   async function run(label: string, fn: () => Promise<void>) {
     setBusy(label);
@@ -378,7 +390,7 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
   const docOp = (label: string, fn: (b: Uint8Array) => Promise<Uint8Array>, done: string) =>
     run(label, async () => {
       if (!bytes) return;
-      await loadBytes(await fn(bytes));
+      await adopt(await fn(bytes));
       toast.success(done);
     });
 
@@ -392,23 +404,20 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
 
   const doExtract = () => run("Extracting text", async () => {
     const t = await ensureText();
-    const joined = t.map((p, i) => `── Page ${i + 1} ──\n${p || "(no selectable text)"}`).join("\n\n");
-    setResult({ title: "Extracted text", text: joined });
-    if (!t.some((p) => p.trim())) toast.info("No text layer found — try OCR for scanned pages.");
+    setResult({ title: "Extracted text", text: t.map((p, i) => `── Page ${i + 1} ──\n${p || "(no selectable text)"}`).join("\n\n") });
+    if (!t.some((p) => p.trim())) toast.info("No text layer — try OCR instead.");
   });
 
   const doOcr = () => run("Running OCR", async () => {
     if (!pdfDoc) return;
     setOcrPct(0);
-    const img = await pageToDataUrl(pdfDoc, page);
-    const text = await ocrPage(img, ocrLang, setOcrPct);
+    const text = await ocrPage(await pageToDataUrl(pdfDoc, page), ocrLang, setOcrPct);
     setResult({ title: `OCR — page ${page}`, text: text.trim() || "(nothing recognised)" });
     toast.success("OCR complete");
   });
 
   const doSearch = () => run("Searching", async () => {
-    const t = await ensureText();
-    const found = searchPages(t, query);
+    const found = searchPages(await ensureText(), query);
     setHits(found);
     if (!found.length) toast.info(`No matches for "${query}"`);
   });
@@ -417,9 +426,26 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
     if (!bytes) return;
     const pages = parsePageRange(splitRange, pageCount);
     if (!pages.length) { toast.error("Enter pages like 1-3, 5"); return; }
-    downloadBytes(await extractPages(bytes, pages), `${fileName}-pages-${splitRange.replace(/\s/g, "")}.pdf`);
+    downloadBytes(await extractPages(bytes, pages), `${fileName}-pages.pdf`);
     setModal(null);
     toast.success(`Exported ${pages.length} page${pages.length > 1 ? "s" : ""}`);
+  });
+
+  const doImages = () => run("Rendering images", async () => {
+    if (!pdfDoc) return;
+    const pages = imgRange.trim() ? parsePageRange(imgRange, pageCount) : [page];
+    if (!pages.length) { toast.error("Enter pages like 1-3, 5"); return; }
+    const ext = imgFmt === "image/png" ? "png" : "jpg";
+    for (const n of pages) downloadBlob(await pageToBlob(pdfDoc, n, imgDpi, imgFmt), `${fileName}-p${n}.${ext}`);
+    setModal(null);
+    toast.success(`Saved ${pages.length} image${pages.length > 1 ? "s" : ""}`);
+  });
+
+  const doOptimise = () => run("Optimising", async () => {
+    if (!bytes) return;
+    const { bytes: out, saved } = await optimisePdf(bytes);
+    await adopt(out);
+    toast.success(saved > 0 ? `Saved ${(saved / 1024).toFixed(0)} KB` : "Already compact — no savings available");
   });
 
   function onMergePicked(e: React.ChangeEvent<HTMLInputElement>) {
@@ -427,8 +453,7 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
     e.target.value = "";
     if (!file || !bytes) return;
     void run("Merging", async () => {
-      const merged = await mergePdfs(bytes, await file.arrayBuffer());
-      await loadBytes(merged);
+      await adopt(await mergePdfs(bytes, await file.arrayBuffer()));
       toast.success(`Merged ${file.name}`);
     });
   }
@@ -447,19 +472,41 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
     const out = await flatten();
     if (!out || !onSaveBytes) return;
     await onSaveBytes(out);
-    await loadBytes(out);
+    await adopt(out);
     setObjs([]); setPast([]); setFuture([]); setDirty(false);
-    toast.success("Saved to your document");
+    toast.success("Saved");
   });
 
-  /* ───────────────────── render ───────────────────── */
-
-  if (!storageUrl) {
-    return <div className="flex h-full items-center justify-center bg-gray-50 dark:bg-gray-900 text-gray-400 text-sm">No PDF loaded.</div>;
-  }
+  /* ───────────── render ───────────── */
 
   const sel = objs.find((o) => o.id === selected) ?? null;
-  const cursor = tool === "select" ? "default" : tool === "text" ? "text" : tool === "eraser" ? "not-allowed" : "crosshair";
+  const liveObjs = useMemo(() => (draft.current ? [...objs, draft.current] : objs), [objs, tick]);
+
+  if (!load) {
+    return <div className="flex h-full items-center justify-center bg-gray-50 dark:bg-gray-900 text-gray-400 text-sm">No PDF attached to this document.</div>;
+  }
+
+  if (fatal && fatal.reason !== "password" && fatal.reason !== "wrong-password") {
+    return (
+      <div className="flex h-full items-center justify-center bg-gray-50 dark:bg-gray-900 p-8">
+        <div className="max-w-md text-center">
+          <div className="text-4xl mb-3">📄</div>
+          <h3 className="font-bold text-gray-900 dark:text-white mb-1">{fatal.message}</h3>
+          {fatal.hint && <p className="text-sm text-gray-500 mb-5">{fatal.hint}</p>}
+          <div className="flex gap-2 justify-center">
+            <button onClick={() => void start()} disabled={!!busy}
+              className="px-4 py-2 text-sm border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700">
+              Try again
+            </button>
+            <button onClick={tryRepair} disabled={!!busy}
+              className="flex items-center gap-1.5 px-4 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">
+              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wrench className="h-3.5 w-3.5" />} Repair file
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const SectionLabel = ({ children }: { children: React.ReactNode }) => (
     <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-2">{children}</p>
@@ -489,10 +536,10 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
             <div className="p-3 space-y-4">
               <div>
                 <SectionLabel>Editing tools</SectionLabel>
-                <div className="grid grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-3 gap-1.5">
                   {TOOLS.map((t) => (
                     <button key={t.id} onClick={() => { setTool(t.id); setSelected(null); }}
-                      className={cn("flex flex-col items-center gap-1 p-2 rounded-lg text-[10px] font-medium border transition-all",
+                      className={cn("flex flex-col items-center gap-1 p-2 rounded-lg text-[9px] font-medium border transition-all",
                         tool === t.id
                           ? "bg-blue-50 dark:bg-blue-900/40 border-blue-300 dark:border-blue-600 text-blue-700 dark:text-blue-300"
                           : "border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-700")}>
@@ -502,17 +549,46 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                 </div>
               </div>
 
-              {(tool === "text" || sel?.kind === "text") && (
+              {tool === "stamp" && (
+                <div>
+                  <SectionLabel>Stamp</SectionLabel>
+                  <div className="grid grid-cols-2 gap-1">
+                    {STAMPS.map((s) => (
+                      <button key={s} onClick={() => setStampText(s)}
+                        className={cn("px-2 py-1.5 text-[10px] font-bold rounded border transition-colors",
+                          stampText === s ? "bg-blue-50 border-blue-300 text-blue-700" : "border-gray-200 dark:border-gray-600 text-gray-600 dark:text-gray-400")}>
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {tool === "signature" && (
+                <div>
+                  <SectionLabel>Signature</SectionLabel>
+                  {signature ? (
+                    <>
+                      <div className="border border-gray-200 dark:border-gray-600 rounded-lg p-2 bg-white mb-1.5">
+                        <img src={signature} alt="Your signature" className="w-full h-12 object-contain" />
+                      </div>
+                      <p className="text-[10px] text-gray-400 mb-1.5">Click the page to place it.</p>
+                    </>
+                  ) : <p className="text-[10px] text-gray-400 mb-1.5">Draw a signature once and reuse it.</p>}
+                  <button onClick={() => setModal("signature")}
+                    className="w-full py-1.5 text-xs border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">
+                    {signature ? "Redraw" : "Draw signature"}
+                  </button>
+                </div>
+              )}
+
+              {(tool === "text" || sel?.kind === "text" || sel?.kind === "stamp") && (
                 <div>
                   <SectionLabel>Text</SectionLabel>
-                  <div className="flex items-center gap-1.5 mb-2">
+                  <div className="flex items-center gap-1.5">
                     <input type="number" min={6} max={96}
-                      value={sel?.kind === "text" ? sel.size ?? fontSize : fontSize}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        setFontSize(v);
-                        if (sel?.kind === "text") updateObj(sel.id, { size: v, h: v * 1.4 });
-                      }}
+                      value={sel && (sel.kind === "text" || sel.kind === "stamp") ? sel.size ?? fontSize : fontSize}
+                      onChange={(e) => { const v = Number(e.target.value); setFontSize(v); if (sel) updateObj(sel.id, { size: v, h: v * 1.4 }); }}
                       className="w-14 text-xs px-1.5 py-1 border border-gray-200 dark:border-gray-600 rounded bg-white dark:bg-gray-700 outline-none" />
                     <span className="text-xs text-gray-400">pt</span>
                     <button onClick={() => { const v = !(sel?.kind === "text" ? sel.bold : bold); setBold(v); if (sel?.kind === "text") updateObj(sel.id, { bold: v }); }}
@@ -533,22 +609,22 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                   <div className="flex flex-wrap gap-1.5">
                     {HL_SWATCHES.map((c) => (
                       <button key={c} onClick={() => setHlColor(c)} style={{ background: c }}
-                        className={cn("h-6 w-6 rounded-full border-2 transition-all", hlColor === c ? "border-blue-500 scale-110" : "border-transparent hover:scale-105")} />
+                        className={cn("h-6 w-6 rounded-full border-2", hlColor === c ? "border-blue-500 scale-110" : "border-transparent hover:scale-105")} />
                     ))}
                   </div>
                 </div>
-              ) : tool !== "select" && tool !== "eraser" && (
+              ) : tool !== "select" && tool !== "eraser" && tool !== "redact" && (
                 <div>
                   <SectionLabel>Colour &amp; width</SectionLabel>
                   <div className="flex flex-wrap gap-1.5 mb-2">
                     {SWATCHES.map((c) => (
                       <button key={c} onClick={() => { setColor(c); if (sel) updateObj(sel.id, { color: c }); }} style={{ background: c }}
-                        className={cn("h-6 w-6 rounded-full border-2 transition-all", color === c ? "border-blue-500 scale-110" : "border-transparent hover:scale-105")} />
+                        className={cn("h-6 w-6 rounded-full border-2", color === c ? "border-blue-500 scale-110" : "border-transparent hover:scale-105")} />
                     ))}
                     <input type="color" value={color} onChange={(e) => { setColor(e.target.value); if (sel) updateObj(sel.id, { color: e.target.value }); }}
                       className="h-6 w-8 cursor-pointer rounded border-0 bg-transparent" />
                   </div>
-                  {tool !== "text" && (
+                  {DRAG_TOOLS.has(tool) && (
                     <div className="flex items-center gap-2">
                       <input type="range" min={1} max={20} value={strokeWidth}
                         onChange={(e) => { const v = Number(e.target.value); setStrokeWidth(v); if (sel) updateObj(sel.id, { strokeWidth: v }); }}
@@ -559,6 +635,23 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                 </div>
               )}
 
+              {sel && (
+                <div>
+                  <SectionLabel>Arrange object</SectionLabel>
+                  <div className="flex gap-1.5">
+                    <button onClick={() => arrange("front")} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-[10px] border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">
+                      <MoveUp className="h-3 w-3" /> Front
+                    </button>
+                    <button onClick={() => arrange("back")} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-[10px] border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">
+                      <MoveDown className="h-3 w-3" /> Back
+                    </button>
+                    <button onClick={() => removeObj(sel.id)} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-[10px] border border-red-200 text-red-500 rounded-lg hover:bg-red-50">
+                      <Trash2 className="h-3 w-3" /> Delete
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div>
                 <SectionLabel>Recognise text</SectionLabel>
                 <select value={ocrLang} onChange={(e) => setOcrLang(e.target.value)}
@@ -566,12 +659,11 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                   {OCR_LANGS.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
                 </select>
                 <button onClick={doOcr} disabled={!!busy}
-                  className="w-full flex items-center justify-center gap-2 px-2.5 py-2 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white transition-colors">
-                  <ScanText className="h-3.5 w-3.5" />
-                  {busy === "Running OCR" ? `OCR ${ocrPct}%` : "OCR this page"}
+                  className="w-full flex items-center justify-center gap-2 px-2.5 py-2 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white">
+                  <ScanText className="h-3.5 w-3.5" />{busy === "Running OCR" ? `OCR ${ocrPct}%` : "OCR this page"}
                 </button>
                 <button onClick={doExtract} disabled={!!busy}
-                  className="w-full mt-1.5 flex items-center gap-2 px-2.5 py-2 text-xs rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 transition-colors">
+                  className="w-full mt-1.5 flex items-center gap-2 px-2.5 py-2 text-xs rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300">
                   <FileText className="h-3.5 w-3.5 text-blue-500" /> Extract all text
                 </button>
               </div>
@@ -582,11 +674,15 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                   {[
                     { icon: <FilePlus className="h-3.5 w-3.5" />, label: "Merge another PDF", onClick: () => mergeInputRef.current?.click() },
                     { icon: <Scissors className="h-3.5 w-3.5" />, label: "Split / export pages", onClick: () => { setSplitRange(`${page}`); setModal("split"); } },
+                    { icon: <Crop className="h-3.5 w-3.5" />, label: "Crop pages", onClick: () => setModal("crop") },
+                    { icon: <FileImage className="h-3.5 w-3.5" />, label: "Export as images", onClick: () => { setImgRange(`${page}`); setModal("images"); } },
                     { icon: <Hash className="h-3.5 w-3.5" />, label: "Add page numbers", onClick: () => setModal("numbers") },
                     { icon: <Droplet className="h-3.5 w-3.5" />, label: "Add watermark", onClick: () => setModal("watermark") },
+                    { icon: <Gauge className="h-3.5 w-3.5" />, label: "Optimise file size", onClick: doOptimise },
+                    { icon: <Wrench className="h-3.5 w-3.5" />, label: "Repair document", onClick: tryRepair },
                   ].map((it) => (
                     <button key={it.label} onClick={it.onClick} disabled={!!busy}
-                      className="w-full flex items-center gap-2 px-2.5 py-2 text-xs rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 disabled:opacity-50 transition-colors">
+                      className="w-full flex items-center gap-2 px-2.5 py-2 text-xs rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 disabled:opacity-50">
                       <span className="text-blue-500">{it.icon}</span>{it.label}
                     </button>
                   ))}
@@ -600,9 +696,9 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
               {thumbs.map((src, i) => {
                 const n = i + 1;
                 return (
-                  <div key={n} className={cn("rounded-lg border-2 overflow-hidden group relative transition-all",
+                  <div key={n} className={cn("rounded-lg border-2 overflow-hidden group relative",
                     page === n ? "border-blue-500" : "border-transparent hover:border-gray-300")}>
-                    <button onClick={() => setPage(n)} className="w-full block">
+                    <button onClick={() => goToPage(n)} className="w-full block">
                       <img src={src} alt={`Page ${n}`} className="w-full" />
                     </button>
                     <div className={cn("text-[10px] py-1 text-center", page === n ? "text-blue-600 font-bold" : "text-gray-500")}>{n}</div>
@@ -615,7 +711,7 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                         { icon: <Trash2 className="h-3 w-3" />, t: "Delete", d: () => docOp("Deleting", (b) => deletePage(b, n), "Page deleted"), off: pageCount <= 1, danger: true },
                       ].map((a, k) => (
                         <button key={k} title={a.t} disabled={a.off || !!busy} onClick={a.d}
-                          className={cn("p-1 bg-white dark:bg-gray-700 rounded shadow border border-gray-200 dark:border-gray-600 disabled:opacity-30 transition-colors",
+                          className={cn("p-1 bg-white dark:bg-gray-700 rounded shadow border border-gray-200 dark:border-gray-600 disabled:opacity-30",
                             a.danger ? "hover:text-red-500" : "hover:text-blue-600")}>
                           {a.icon}
                         </button>
@@ -624,7 +720,6 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                   </div>
                 );
               })}
-              {pageCount > thumbs.length && <p className="text-[10px] text-gray-400 text-center py-2">+ {pageCount - thumbs.length} more pages</p>}
             </div>
           )}
 
@@ -636,7 +731,7 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                   onKeyDown={(e) => e.key === "Enter" && doSearch()}
                   className="flex-1 min-w-0 text-xs px-2.5 py-2 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none focus:border-blue-400" />
                 <button onClick={doSearch} disabled={!!busy || !query.trim()}
-                  className="px-3 py-2 text-xs bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors">
+                  className="px-3 py-2 text-xs bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50">
                   {busy === "Searching" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Go"}
                 </button>
               </div>
@@ -645,8 +740,8 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                   <p className="text-[10px] text-gray-400 mt-3 mb-1.5">{hits.length} match{hits.length > 1 ? "es" : ""}</p>
                   <div className="space-y-1">
                     {hits.slice(0, 200).map((h, i) => (
-                      <button key={i} onClick={() => setPage(h.page)}
-                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors">
+                      <button key={i} onClick={() => goToPage(h.page)}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-900/30">
                         <span className="text-[10px] font-bold text-blue-600">Page {h.page}</span>
                         <p className="text-[11px] text-gray-600 dark:text-gray-400 leading-snug line-clamp-2">…{h.excerpt}…</p>
                       </button>
@@ -661,109 +756,76 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
 
       {/* ═══ MAIN ═══ */}
       <div className="flex-1 flex flex-col overflow-hidden">
-        <div className="flex items-center gap-2 px-3 py-2 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 shrink-0">
-          <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page === 1}
+        <div className="flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 shrink-0 flex-wrap">
+          <button onClick={() => goToPage(Math.max(1, page - 1))} disabled={page === 1}
             className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40"><ChevronLeft className="h-4 w-4" /></button>
           <div className="flex items-center gap-1 text-xs">
             <input type="number" min={1} max={pageCount} value={page}
-              onChange={(e) => setPage(Math.max(1, Math.min(pageCount, Number(e.target.value) || 1)))}
+              onChange={(e) => goToPage(Math.max(1, Math.min(pageCount, Number(e.target.value) || 1)))}
               className="w-11 text-center border border-gray-200 dark:border-gray-600 rounded px-1 py-0.5 bg-white dark:bg-gray-700 outline-none" />
             <span className="text-gray-400">/ {pageCount}</span>
           </div>
-          <button onClick={() => setPage((p) => Math.min(pageCount, p + 1))} disabled={page === pageCount}
+          <button onClick={() => goToPage(Math.min(pageCount, page + 1))} disabled={page === pageCount}
             className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40"><ChevronRight className="h-4 w-4" /></button>
 
-          <div className="w-px h-5 bg-gray-200 dark:bg-gray-600" />
-          <button onClick={undo} disabled={!past.length} title="Undo (Ctrl+Z)"
-            className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-30"><Undo2 className="h-4 w-4" /></button>
-          <button onClick={redo} disabled={!future.length} title="Redo (Ctrl+Shift+Z)"
-            className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-30"><Redo2 className="h-4 w-4" /></button>
-          {selected && (
-            <button onClick={() => removeObj(selected)} title="Delete selected"
-              className="p-1.5 rounded hover:bg-red-50 text-red-500"><Trash2 className="h-4 w-4" /></button>
-          )}
+          <div className="w-px h-5 bg-gray-200 dark:bg-gray-600 mx-0.5" />
+          <button onClick={undo} disabled={!past.length} title="Undo (Ctrl+Z)" className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-30"><Undo2 className="h-4 w-4" /></button>
+          <button onClick={redo} disabled={!future.length} title="Redo" className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-30"><Redo2 className="h-4 w-4" /></button>
 
-          <div className="w-px h-5 bg-gray-200 dark:bg-gray-600" />
-          <button onClick={() => setScale((s) => Math.max(0.3, +(s - 0.15).toFixed(2)))}
-            className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700"><ZoomOut className="h-4 w-4" /></button>
+          <div className="w-px h-5 bg-gray-200 dark:bg-gray-600 mx-0.5" />
+          <button onClick={() => { setFit("none"); setScale((s) => Math.max(0.25, +(s - 0.15).toFixed(2))); }} className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700"><ZoomOut className="h-4 w-4" /></button>
           <span className="text-xs w-11 text-center">{Math.round(scale * 100)}%</span>
-          <button onClick={() => setScale((s) => Math.min(4, +(s + 0.15).toFixed(2)))}
-            className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700"><ZoomIn className="h-4 w-4" /></button>
-          <button onClick={() => setScale(1.2)} title="Reset zoom"
-            className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700"><Maximize2 className="h-4 w-4" /></button>
-          <button onClick={() => docOp("Rotating", (b) => rotatePage(b, page, 90), "Page rotated")} disabled={!!busy} title="Rotate this page"
+          <button onClick={() => { setFit("none"); setScale((s) => Math.min(5, +(s + 0.15).toFixed(2))); }} className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700"><ZoomIn className="h-4 w-4" /></button>
+          <button onClick={() => setFit(fit === "width" ? "none" : "width")} title="Fit width"
+            className={cn("p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700", fit === "width" && "bg-blue-100 text-blue-600")}><MoveHorizontal className="h-4 w-4" /></button>
+          <button onClick={() => setFit(fit === "page" ? "none" : "page")} title="Fit page"
+            className={cn("p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700", fit === "page" && "bg-blue-100 text-blue-600")}><Square className="h-4 w-4" /></button>
+          <button onClick={() => setNight((v) => !v)} title="Reading mode" className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700">
+            {night ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+          <button onClick={() => docOp("Rotating", (b) => rotatePage(b, page, 90), "Page rotated")} disabled={!!busy} title="Rotate page"
             className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40"><RotateCw className="h-4 w-4" /></button>
 
           <div className="flex-1" />
           {busy && <span className="text-xs text-blue-500 flex items-center gap-1.5"><Loader2 className="h-3.5 w-3.5 animate-spin" />{busy}…</span>}
           {dirty && !busy && <span className="text-xs text-amber-500 font-medium">Unsaved edits</span>}
-
           {onSaveBytes && (
             <button onClick={doSave} disabled={!!busy || !dirty}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-40 transition-colors">
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-40">
               <Save className="h-3.5 w-3.5" /> Save
             </button>
           )}
           <button onClick={doDownload} disabled={!!busy}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg transition-colors">
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg">
             <Download className="h-3.5 w-3.5" /> Download
           </button>
         </div>
 
-        <div className="flex-1 overflow-auto bg-gray-200 dark:bg-gray-950 p-6 flex justify-center items-start">
+        <div ref={scrollRef} className={cn("flex-1 overflow-auto p-6 space-y-5", night ? "bg-black" : "bg-gray-200 dark:bg-gray-950")}>
           {loading ? (
-            <div className="flex items-center gap-2 text-sm text-gray-400 mt-20"><Loader2 className="h-5 w-5 animate-spin" /> Loading PDF…</div>
+            <div className="flex items-center justify-center gap-2 text-sm text-gray-400 mt-20"><Loader2 className="h-5 w-5 animate-spin" /> Loading PDF…</div>
           ) : (
-            <div ref={pageWrapRef} className="relative shadow-2xl bg-white touch-none"
-              style={{ cursor, width: pageSize.w * scale, height: pageSize.h * scale }}
-              onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerLeave={onUp}>
-              <canvas ref={canvasRef} className="block absolute inset-0" />
-
-              {objs.filter((o) => o.page === page && o.kind === "text").map((o) => (
-                <div key={o.id} className={cn("absolute group", selected === o.id && "ring-2 ring-blue-500")}
-                  style={{ left: o.x * scale, top: o.y * scale, minWidth: 40 }}
-                  onPointerDown={(e) => { e.stopPropagation(); setSelected(o.id); }}>
-                  <div id={`t-${o.id}`} contentEditable suppressContentEditableWarning
-                    onBlur={(e) => updateObj(o.id, { text: e.currentTarget.innerText })}
-                    onPointerDown={(e) => e.stopPropagation()}
-                    data-ph="Type…"
-                    className="outline-none whitespace-pre leading-tight empty:before:content-[attr(data-ph)] empty:before:text-gray-400"
-                    style={{
-                      fontSize: (o.size ?? 14) * scale, color: o.color,
-                      fontWeight: o.bold ? 700 : 400, fontStyle: o.italic ? "italic" : "normal",
-                      fontFamily: "Helvetica, Arial, sans-serif",
-                    }}>
-                    {o.text}
-                  </div>
-                  {selected === o.id && (
-                    <>
-                      <div title="Drag to move"
-                        onPointerDown={(e) => { e.stopPropagation(); const p = posOf(e); dragRef.current = { id: o.id, dx: p.x - o.x, dy: p.y - o.y }; }}
-                        className="absolute -top-5 left-0 px-1.5 h-4 bg-blue-500 text-white text-[9px] rounded cursor-move flex items-center">⠿ move</div>
-                      <button onClick={() => removeObj(o.id)}
-                        className="absolute -top-5 -right-5 bg-red-500 text-white rounded-full p-0.5"><X className="h-3 w-3" /></button>
-                    </>
-                  )}
-                </div>
-              ))}
-
-              {objs.filter((o) => o.page === page && o.kind === "image").map((o) => (
-                <div key={o.id} className={cn("absolute", selected === o.id && "ring-2 ring-blue-500")}
-                  style={{ left: o.x * scale, top: o.y * scale, width: o.w * scale, height: o.h * scale }}
-                  onPointerDown={(e) => { e.stopPropagation(); setSelected(o.id); const p = posOf(e); dragRef.current = { id: o.id, dx: p.x - o.x, dy: p.y - o.y }; }}>
-                  <img src={o.dataUrl} alt="" className="w-full h-full object-contain pointer-events-none" draggable={false} />
-                  {selected === o.id && (
-                    <>
-                      <div title="Drag to resize"
-                        onPointerDown={(e) => { e.stopPropagation(); dragRef.current = { id: o.id, dx: 0, dy: 0, resize: true }; }}
-                        className="absolute -bottom-1.5 -right-1.5 h-3.5 w-3.5 bg-blue-500 border-2 border-white rounded-sm cursor-se-resize" />
-                      <button onClick={() => removeObj(o.id)}
-                        className="absolute -top-2.5 -right-2.5 bg-red-500 text-white rounded-full p-0.5"><X className="h-3 w-3" /></button>
-                    </>
-                  )}
-                </div>
-              ))}
-            </div>
+            sizes.map((size, i) => (
+              <PageView
+                key={i + 1}
+                pageNum={i + 1}
+                size={size}
+                scale={scale}
+                night={night}
+                active={visible.has(i + 1)}
+                pdfDoc={pdfDoc}
+                objs={liveObjs.filter((o) => o.page === i + 1)}
+                selected={selected}
+                tool={tool}
+                onDown={onDown}
+                onMove={onMove}
+                onUp={onUp}
+                onSelect={setSelected}
+                onUpdate={updateObj}
+                onRemove={removeObj}
+                startDrag={(id, dx, dy, resize) => { dragRef.current = { id, dx, dy, resize }; }}
+              />
+            ))
           )}
         </div>
       </div>
@@ -779,11 +841,11 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
             className="flex-1 p-3 text-[11px] leading-relaxed font-mono bg-gray-50 dark:bg-gray-900 text-gray-700 dark:text-gray-300 resize-none outline-none" />
           <div className="flex gap-2 p-3 border-t border-gray-200 dark:border-gray-700">
             <button onClick={() => { void navigator.clipboard.writeText(result.text); toast.success("Copied"); }}
-              className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
+              className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">
               <Check className="h-3.5 w-3.5" /> Copy
             </button>
             <button onClick={() => downloadText(result.text, `${fileName}.txt`)}
-              className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors">
+              className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg">
               <Download className="h-3.5 w-3.5" /> .txt
             </button>
           </div>
@@ -792,18 +854,76 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
 
       {/* ═══ MODALS ═══ */}
       {modal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={() => setModal(null)}>
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+          onClick={() => modal !== "password" && setModal(null)}>
           <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl p-5 w-full max-w-sm" onClick={(e) => e.stopPropagation()}>
+            {modal === "password" && (
+              <>
+                <h3 className="font-bold text-sm mb-1 flex items-center gap-2 text-gray-900 dark:text-white"><Lock className="h-4 w-4 text-amber-500" /> Password required</h3>
+                <p className="text-xs text-gray-500 mb-3">{fatal?.reason === "wrong-password" ? "That password was not accepted. Try again." : "This PDF is protected. Enter its password to open it."}</p>
+                <input autoFocus type="password" value={password} onChange={(e) => setPassword(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") { setModal(null); void start(password); } }}
+                  className="w-full text-sm px-3 py-2 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none focus:border-blue-400 mb-3" />
+                <button onClick={() => { setModal(null); void start(password); }} disabled={!password}
+                  className="w-full py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">Unlock</button>
+              </>
+            )}
+            {modal === "signature" && <SignaturePad onDone={(d) => { setSignature(d); localStorage.setItem("resurect-signature", d); setModal(null); setTool("signature"); toast.success("Signature saved — click the page to place it"); }} onCancel={() => setModal(null)} />}
             {modal === "split" && (
               <>
                 <h3 className="font-bold text-sm mb-1 text-gray-900 dark:text-white">Export pages</h3>
-                <p className="text-xs text-gray-500 mb-3">Pulls the pages you list into a new PDF. Document has {pageCount} pages.</p>
+                <p className="text-xs text-gray-500 mb-3">Pulls the pages you list into a new PDF. {pageCount} pages total.</p>
                 <input autoFocus value={splitRange} onChange={(e) => setSplitRange(e.target.value)} placeholder="e.g. 1-3, 7, 10-12"
                   onKeyDown={(e) => e.key === "Enter" && doSplit()}
                   className="w-full text-sm px-3 py-2 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none focus:border-blue-400 mb-3" />
+                <ModalButtons onCancel={() => setModal(null)} onOk={doSplit} okLabel="Export" busy={!!busy} />
+              </>
+            )}
+            {modal === "images" && (
+              <>
+                <h3 className="font-bold text-sm mb-1 text-gray-900 dark:text-white">Export as images</h3>
+                <p className="text-xs text-gray-500 mb-3">Saves each page as a picture file.</p>
+                <input value={imgRange} onChange={(e) => setImgRange(e.target.value)} placeholder={`Pages — e.g. 1-3 (blank = page ${page})`}
+                  className="w-full text-sm px-3 py-2 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none focus:border-blue-400 mb-2.5" />
+                <div className="flex gap-2 mb-2.5">
+                  {(["image/png", "image/jpeg"] as const).map((f) => (
+                    <button key={f} onClick={() => setImgFmt(f)}
+                      className={cn("flex-1 py-1.5 text-xs rounded-lg border", imgFmt === f ? "bg-blue-50 border-blue-300 text-blue-700" : "border-gray-200 dark:border-gray-600 text-gray-500")}>
+                      {f === "image/png" ? "PNG" : "JPEG"}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2 mb-3">
+                  <span className="text-xs text-gray-500">Quality</span>
+                  <input type="range" min={1} max={4} step={0.5} value={imgDpi} onChange={(e) => setImgDpi(Number(e.target.value))} className="flex-1" />
+                  <span className="text-xs text-gray-400 w-10">{imgDpi}×</span>
+                </div>
+                <ModalButtons onCancel={() => setModal(null)} onOk={doImages} okLabel="Export" busy={!!busy} />
+              </>
+            )}
+            {modal === "crop" && (
+              <>
+                <h3 className="font-bold text-sm mb-1 text-gray-900 dark:text-white">Crop pages</h3>
+                <p className="text-xs text-gray-500 mb-3">Points trimmed from each edge (72 points = 1 inch).</p>
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  {(["top", "right", "bottom", "left"] as const).map((side) => (
+                    <label key={side} className="text-xs text-gray-500">
+                      <span className="capitalize">{side}</span>
+                      <input type="number" min={0} value={crop[side]} onChange={(e) => setCrop({ ...crop, [side]: Number(e.target.value) })}
+                        className="w-full mt-0.5 text-sm px-2 py-1.5 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none" />
+                    </label>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 mb-3 cursor-pointer">
+                  <input type="checkbox" checked={crop.all} onChange={(e) => setCrop({ ...crop, all: e.target.checked })} />
+                  <span className="text-xs text-gray-600 dark:text-gray-400">Apply to all pages (otherwise page {page} only)</span>
+                </label>
                 <div className="flex gap-2">
-                  <button onClick={() => setModal(null)} className="flex-1 py-2 text-sm border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Cancel</button>
-                  <button onClick={doSplit} disabled={!!busy} className="flex-1 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">Export</button>
+                  <button onClick={() => { setModal(null); void docOp("Resetting crop", resetCrop, "Crop reset"); }}
+                    className="flex-1 py-2 text-sm border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Reset</button>
+                  <button disabled={!!busy}
+                    onClick={() => { setModal(null); const pages = crop.all ? Array.from({ length: pageCount }, (_, i) => i + 1) : [page]; void docOp("Cropping", (b) => cropPages(b, pages, crop), "Pages cropped"); }}
+                    className="flex-1 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">Crop</button>
                 </div>
               </>
             )}
@@ -811,7 +931,7 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
               <>
                 <h3 className="font-bold text-sm mb-1 text-gray-900 dark:text-white">Add watermark</h3>
                 <p className="text-xs text-gray-500 mb-3">Stamps diagonally across every page.</p>
-                <input autoFocus value={wmText} onChange={(e) => setWmText(e.target.value)} placeholder="DRAFT"
+                <input autoFocus value={wmText} onChange={(e) => setWmText(e.target.value)}
                   className="w-full text-sm px-3 py-2 border border-gray-200 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 outline-none focus:border-blue-400 mb-3" />
                 <div className="flex items-center gap-3 mb-3">
                   <input type="color" value={wmColor} onChange={(e) => setWmColor(e.target.value)} className="h-8 w-12 rounded border-0 cursor-pointer bg-transparent" />
@@ -819,12 +939,8 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                   <input type="range" min={5} max={60} value={wmOpacity * 100} onChange={(e) => setWmOpacity(Number(e.target.value) / 100)} className="flex-1" />
                   <span className="text-xs text-gray-400 w-8">{Math.round(wmOpacity * 100)}%</span>
                 </div>
-                <div className="flex gap-2">
-                  <button onClick={() => setModal(null)} className="flex-1 py-2 text-sm border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Cancel</button>
-                  <button disabled={!!busy || !wmText.trim()}
-                    onClick={() => { setModal(null); void docOp("Adding watermark", (b) => addWatermark(b, wmText, wmColor, wmOpacity), "Watermark added"); }}
-                    className="flex-1 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">Apply</button>
-                </div>
+                <ModalButtons onCancel={() => setModal(null)} busy={!!busy}
+                  onOk={() => { setModal(null); void docOp("Adding watermark", (b) => addWatermark(b, wmText, wmColor, wmOpacity), "Watermark added"); }} okLabel="Apply" />
               </>
             )}
             {modal === "numbers" && (
@@ -839,12 +955,8 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
                     </label>
                   ))}
                 </div>
-                <div className="flex gap-2">
-                  <button onClick={() => setModal(null)} className="flex-1 py-2 text-sm border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Cancel</button>
-                  <button disabled={!!busy}
-                    onClick={() => { setModal(null); void docOp("Numbering", (b) => addPageNumbers(b, numPos), "Page numbers added"); }}
-                    className="flex-1 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">Apply</button>
-                </div>
+                <ModalButtons onCancel={() => setModal(null)} busy={!!busy}
+                  onOk={() => { setModal(null); void docOp("Numbering", (b) => addPageNumbers(b, numPos), "Page numbers added"); }} okLabel="Apply" />
               </>
             )}
           </div>
@@ -854,4 +966,283 @@ export function PdfEditor({ storageUrl, fileName = "document", onSaveBytes }: Pr
   );
 }
 
-export { hexToRgb };
+function ModalButtons({ onCancel, onOk, okLabel, busy }: { onCancel: () => void; onOk: () => void; okLabel: string; busy: boolean }) {
+  return (
+    <div className="flex gap-2">
+      <button onClick={onCancel} className="flex-1 py-2 text-sm border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Cancel</button>
+      <button onClick={onOk} disabled={busy} className="flex-1 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">{okLabel}</button>
+    </div>
+  );
+}
+
+/* ───────────── one page ───────────── */
+
+interface PageViewProps {
+  pageNum: number;
+  size: { w: number; h: number };
+  scale: number;
+  night: boolean;
+  active: boolean;
+  pdfDoc: pdfjsLib.PDFDocumentProxy | null;
+  objs: PdfObj[];
+  selected: string | null;
+  tool: Tool;
+  onDown: (page: number, x: number, y: number) => void;
+  onMove: (x: number, y: number) => void;
+  onUp: () => void;
+  onSelect: (id: string | null) => void;
+  onUpdate: (id: string, patch: Partial<PdfObj>) => void;
+  onRemove: (id: string) => void;
+  startDrag: (id: string, dx: number, dy: number, resize?: boolean) => void;
+}
+
+function PageView({
+  pageNum, size, scale, night, active, pdfDoc, objs, selected, tool,
+  onDown, onMove, onUp, onSelect, onUpdate, onRemove, startDrag,
+}: PageViewProps) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const taskRef = useRef<{ cancel: () => void } | null>(null);
+  const W = size.w * scale;
+  const H = size.h * scale;
+
+  useEffect(() => {
+    if (!active || !pdfDoc || !canvasRef.current) return;
+    let dead = false;
+    (async () => {
+      const p = await pdfDoc.getPage(pageNum);
+      if (dead || !canvasRef.current) return;
+      const vp = p.getViewport({ scale });
+      const canvas = canvasRef.current;
+      canvas.width = Math.ceil(vp.width);
+      canvas.height = Math.ceil(vp.height);
+      const ctx = canvas.getContext("2d")!;
+      taskRef.current?.cancel();
+      const task = p.render({ canvasContext: ctx, canvas, viewport: vp });
+      taskRef.current = task;
+      try { await task.promise; } catch { return; }
+      if (dead) return;
+      drawObjects(ctx, objs, scale, selected);
+    })();
+    return () => { dead = true; };
+  }, [active, pdfDoc, pageNum, scale, objs, selected]);
+
+  function pos(e: React.PointerEvent) {
+    const r = wrapRef.current!.getBoundingClientRect();
+    return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale };
+  }
+
+  const cursor = tool === "select" ? "default"
+    : tool === "text" || tool === "note" ? "text"
+      : tool === "eraser" ? "not-allowed" : "crosshair";
+
+  return (
+    <div data-page={pageNum} className="flex justify-center">
+      <div ref={wrapRef} className="relative shadow-2xl bg-white touch-none shrink-0"
+        style={{ width: W, height: H, cursor }}
+        onPointerDown={(e) => { const p = pos(e); (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); onDown(pageNum, p.x, p.y); }}
+        onPointerMove={(e) => { const p = pos(e); onMove(p.x, p.y); }}
+        onPointerUp={onUp}
+        onPointerCancel={onUp}>
+        <canvas ref={canvasRef} className="block absolute inset-0" style={night ? { filter: "invert(1) hue-rotate(180deg)" } : undefined} />
+        {!active && <div className="absolute inset-0 flex items-center justify-center text-xs text-gray-300">Page {pageNum}</div>}
+
+        {objs.filter((o) => o.kind === "text").map((o) => (
+          <div key={o.id} className={cn("absolute group", selected === o.id && "ring-2 ring-blue-500")}
+            style={{ left: o.x * scale, top: o.y * scale, minWidth: 40 }}
+            onPointerDown={(e) => { e.stopPropagation(); onSelect(o.id); }}>
+            <div id={`t-${o.id}`} contentEditable suppressContentEditableWarning data-ph="Type…"
+              onBlur={(e) => onUpdate(o.id, { text: e.currentTarget.innerText })}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="outline-none whitespace-pre leading-tight empty:before:content-[attr(data-ph)] empty:before:text-gray-400"
+              style={{
+                fontSize: (o.size ?? 14) * scale, color: o.color,
+                fontWeight: o.bold ? 700 : 400, fontStyle: o.italic ? "italic" : "normal",
+                fontFamily: "Helvetica, Arial, sans-serif",
+              }}>
+              {o.text}
+            </div>
+            {selected === o.id && (
+              <>
+                <div title="Drag to move"
+                  onPointerDown={(e) => { e.stopPropagation(); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }}
+                  className="absolute -top-5 left-0 px-1.5 h-4 bg-blue-500 text-white text-[9px] rounded cursor-move flex items-center">⠿ move</div>
+                <button onClick={() => onRemove(o.id)} className="absolute -top-5 -right-5 bg-red-500 text-white rounded-full p-0.5"><X className="h-3 w-3" /></button>
+              </>
+            )}
+          </div>
+        ))}
+
+        {objs.filter((o) => o.kind === "image").map((o) => (
+          <div key={o.id} className={cn("absolute", selected === o.id && "ring-2 ring-blue-500")}
+            style={{ left: o.x * scale, top: o.y * scale, width: o.w * scale, height: o.h * scale }}
+            onPointerDown={(e) => { e.stopPropagation(); onSelect(o.id); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }}>
+            <img src={o.dataUrl} alt="" className="w-full h-full object-contain pointer-events-none" draggable={false} />
+            {selected === o.id && (
+              <>
+                <div onPointerDown={(e) => { e.stopPropagation(); startDrag(o.id, 0, 0, true); }} title="Drag to resize"
+                  className="absolute -bottom-1.5 -right-1.5 h-3.5 w-3.5 bg-blue-500 border-2 border-white rounded-sm cursor-se-resize" />
+                <button onClick={() => onRemove(o.id)} className="absolute -top-2.5 -right-2.5 bg-red-500 text-white rounded-full p-0.5"><X className="h-3 w-3" /></button>
+              </>
+            )}
+          </div>
+        ))}
+
+        {objs.filter((o) => o.kind === "note").map((o) => (
+          <div key={o.id} className="absolute" style={{ left: o.x * scale, top: o.y * scale }}
+            onPointerDown={(e) => { e.stopPropagation(); onSelect(o.id); }}>
+            <div onPointerDown={(e) => { e.stopPropagation(); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }}
+              className="h-[18px] w-[18px] rounded-sm border border-black/40 flex items-center justify-center text-[11px] font-bold cursor-move shadow"
+              style={{ background: o.color }}>!</div>
+            {selected === o.id && (
+              <div className="absolute left-6 top-0 w-52 bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg shadow-xl p-2 z-10"
+                onPointerDown={(e) => e.stopPropagation()}>
+                <textarea id={`note-${o.id}`} defaultValue={o.text} placeholder="Add a comment…"
+                  onBlur={(e) => onUpdate(o.id, { text: e.target.value })}
+                  className="w-full h-16 text-[11px] resize-none outline-none bg-transparent text-gray-800 dark:text-gray-100" />
+                <div className="flex items-center justify-between">
+                  <div className="flex gap-1">
+                    {["#fde047", "#86efac", "#93c5fd", "#fca5a5"].map((c) => (
+                      <button key={c} onClick={() => onUpdate(o.id, { color: c })} style={{ background: c }}
+                        className={cn("h-4 w-4 rounded-full border", o.color === c ? "border-blue-500" : "border-transparent")} />
+                    ))}
+                  </div>
+                  <button onClick={() => onRemove(o.id)} className="text-red-500 hover:text-red-600"><Trash2 className="h-3 w-3" /></button>
+                </div>
+              </div>
+            )}
+          </div>
+        ))}
+
+        {objs.filter((o) => o.kind === "stamp").map((o) => (
+          <div key={o.id} className={cn("absolute flex items-center justify-center font-black tracking-wider rounded cursor-move select-none",
+            selected === o.id && "ring-2 ring-blue-500")}
+            style={{
+              left: o.x * scale, top: o.y * scale,
+              fontSize: (o.size ?? 22) * scale, color: o.color,
+              border: `${2.5 * scale}px solid ${o.color}`, background: `${o.color}1a`,
+              padding: `${9 * scale}px ${14 * scale}px`,
+            }}
+            onPointerDown={(e) => { e.stopPropagation(); onSelect(o.id); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }}>
+            {o.text}
+            {selected === o.id && (
+              <button onClick={() => onRemove(o.id)} className="absolute -top-2.5 -right-2.5 bg-red-500 text-white rounded-full p-0.5"><X className="h-3 w-3" /></button>
+            )}
+          </div>
+        ))}
+
+        {objs.filter((o) => o.kind === "link").map((o) => (
+          <a key={o.id} href={o.href} target="_blank" rel="noreferrer" title={o.href}
+            className={cn("absolute border-b-2 border-blue-500 bg-blue-500/10 hover:bg-blue-500/20", selected === o.id && "ring-2 ring-blue-500")}
+            style={{ left: o.x * scale, top: o.y * scale, width: o.w * scale, height: o.h * scale }}
+            onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); onSelect(o.id); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Shapes, strokes, highlights and redactions are painted straight onto the canvas. */
+function drawObjects(ctx: CanvasRenderingContext2D, objs: PdfObj[], scale: number, selected: string | null) {
+  for (const o of objs) {
+    if (["text", "image", "note", "stamp", "link"].includes(o.kind)) continue;
+    ctx.save();
+    ctx.strokeStyle = o.color;
+    ctx.fillStyle = o.color;
+    ctx.lineWidth = (o.strokeWidth ?? 2) * scale;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    const X = o.x * scale, Y = o.y * scale, W = o.w * scale, Hh = o.h * scale;
+    switch (o.kind) {
+      case "highlight":
+        ctx.globalAlpha = o.opacity ?? 0.35;
+        ctx.fillRect(X, Y, W, Hh);
+        break;
+      case "redact":
+        ctx.fillStyle = "#000";
+        ctx.fillRect(X, Y, W, Hh);
+        break;
+      case "rect":
+        ctx.strokeRect(X, Y, W, Hh);
+        break;
+      case "circle":
+        ctx.beginPath();
+        ctx.ellipse(X + W / 2, Y + Hh / 2, Math.abs(W / 2), Math.abs(Hh / 2), 0, 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      case "line":
+        ctx.beginPath(); ctx.moveTo(X, Y); ctx.lineTo(X + W, Y + Hh); ctx.stroke();
+        break;
+      case "arrow": {
+        const x2 = X + W, y2 = Y + Hh;
+        ctx.beginPath(); ctx.moveTo(X, Y); ctx.lineTo(x2, y2); ctx.stroke();
+        const a = Math.atan2(y2 - Y, x2 - X);
+        const head = (10 + (o.strokeWidth ?? 2) * 2) * scale;
+        ctx.beginPath();
+        ctx.moveTo(x2, y2); ctx.lineTo(x2 - head * Math.cos(a - Math.PI / 7), y2 - head * Math.sin(a - Math.PI / 7));
+        ctx.moveTo(x2, y2); ctx.lineTo(x2 - head * Math.cos(a + Math.PI / 7), y2 - head * Math.sin(a + Math.PI / 7));
+        ctx.stroke();
+        break;
+      }
+      case "stroke":
+        if (!o.points || o.points.length < 2) break;
+        ctx.beginPath();
+        ctx.moveTo(o.points[0].x * scale, o.points[0].y * scale);
+        o.points.slice(1).forEach((p) => ctx.lineTo(p.x * scale, p.y * scale));
+        ctx.stroke();
+        break;
+    }
+    if (o.id === selected) {
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = "#2563eb";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(Math.min(X, X + W) - 4, Math.min(Y, Y + Hh) - 4, Math.abs(W) + 8, Math.abs(Hh) + 8);
+    }
+    ctx.restore();
+  }
+}
+
+/* ───────────── signature pad ───────────── */
+
+function SignaturePad({ onDone, onCancel }: { onDone: (dataUrl: string) => void; onCancel: () => void }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const drawing = useRef(false);
+  const [empty, setEmpty] = useState(true);
+
+  function pos(e: React.PointerEvent) {
+    const r = ref.current!.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  return (
+    <>
+      <h3 className="font-bold text-sm mb-1 text-gray-900 dark:text-white">Draw your signature</h3>
+      <p className="text-xs text-gray-500 mb-3">Use a mouse, trackpad or finger. It is saved on this device only.</p>
+      <canvas ref={ref} width={340} height={140}
+        className="w-full border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg bg-white touch-none cursor-crosshair mb-1"
+        onPointerDown={(e) => {
+          drawing.current = true; setEmpty(false);
+          const ctx = ref.current!.getContext("2d")!;
+          const p = pos(e);
+          ctx.strokeStyle = "#111"; ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.lineJoin = "round";
+          ctx.beginPath(); ctx.moveTo(p.x, p.y);
+        }}
+        onPointerMove={(e) => {
+          if (!drawing.current) return;
+          const ctx = ref.current!.getContext("2d")!;
+          const p = pos(e);
+          ctx.lineTo(p.x, p.y); ctx.stroke();
+        }}
+        onPointerUp={() => { drawing.current = false; }}
+        onPointerLeave={() => { drawing.current = false; }} />
+      <button onClick={() => { ref.current!.getContext("2d")!.clearRect(0, 0, 340, 140); setEmpty(true); }}
+        className="text-[11px] text-gray-400 hover:text-gray-600 mb-3">Clear</button>
+      <div className="flex gap-2">
+        <button onClick={onCancel} className="flex-1 py-2 text-sm border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Cancel</button>
+        <button disabled={empty} onClick={() => onDone(ref.current!.toDataURL("image/png"))}
+          className="flex-1 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">Use signature</button>
+      </div>
+    </>
+  );
+}

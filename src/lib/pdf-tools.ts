@@ -1,4 +1,7 @@
-import { PDFDocument, rgb, degrees, StandardFonts, type PDFFont } from "pdf-lib";
+import {
+  PDFDocument, rgb, degrees, StandardFonts, PDFName, PDFString, PDFArray,
+  type PDFFont, type PDFPage,
+} from "pdf-lib";
 import * as pdfjsLib from "pdfjs-dist";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -6,7 +9,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   import.meta.url
 ).toString();
 
-export type ObjKind = "text" | "stroke" | "highlight" | "rect" | "circle" | "line" | "arrow" | "image";
+export type ObjKind =
+  | "text" | "stroke" | "highlight" | "rect" | "circle" | "line" | "arrow"
+  | "image" | "note" | "stamp" | "link" | "redact";
 
 /** All coordinates are in PDF points with the origin at the TOP-LEFT of the page. */
 export interface PdfObj {
@@ -26,6 +31,25 @@ export interface PdfObj {
   points?: { x: number; y: number }[];
   dataUrl?: string;
   opacity?: number;
+  href?: string;
+}
+
+/** Attaches a real clickable URI annotation to a page. */
+function addLinkAnnotation(doc: PDFDocument, page: PDFPage, rect: [number, number, number, number], url: string) {
+  const annot = doc.context.register(
+    doc.context.obj({
+      Type: "Annot",
+      Subtype: "Link",
+      Rect: rect,
+      Border: [0, 0, 0],
+      F: 4,
+      A: doc.context.obj({ Type: "Action", S: "URI", URI: PDFString.of(url) }),
+    })
+  );
+  const key = PDFName.of("Annots");
+  const existing = page.node.get(key);
+  if (existing instanceof PDFArray) existing.push(annot);
+  else page.node.set(key, doc.context.obj([annot]));
 }
 
 export function hexToRgb(hex: string) {
@@ -38,9 +62,62 @@ export function hexToRgb(hex: string) {
   };
 }
 
-/** pdf.js detaches the buffer it is given, so always hand it its own copy. */
-export async function openPdf(bytes: Uint8Array) {
-  return pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+export type PdfOpenReason = "password" | "wrong-password" | "corrupt" | "empty" | "unknown";
+
+export class PdfOpenError extends Error {
+  reason: PdfOpenReason;
+  hint?: string;
+  constructor(message: string, reason: PdfOpenReason, hint?: string) {
+    super(message);
+    this.name = "PdfOpenError";
+    this.reason = reason;
+    this.hint = hint;
+  }
+}
+
+/**
+ * pdf.js detaches the buffer it is given, so always hand it its own copy.
+ * Translates pdf.js's internal exceptions into something we can show a user.
+ */
+export async function openPdf(bytes: Uint8Array, password?: string) {
+  if (!bytes.length) {
+    throw new PdfOpenError("The file is empty.", "empty", "Nothing was stored for this document.");
+  }
+  // A PDF must start with %PDF- (allow a little leading junk, as readers do).
+  const head = new TextDecoder("latin1").decode(bytes.subarray(0, 1024));
+  if (!head.includes("%PDF-")) {
+    const looksLikeJson = head.trimStart().startsWith("{");
+    throw new PdfOpenError(
+      looksLikeJson ? "The server returned an error instead of the file." : "This file is not a PDF.",
+      "corrupt",
+      looksLikeJson ? "The download link may have expired — reload the page." : `It starts with "${head.slice(0, 24).replace(/[^\x20-\x7e]/g, "·")}".`
+    );
+  }
+  try {
+    return await pdfjsLib.getDocument({ data: bytes.slice(), password }).promise;
+  } catch (e) {
+    const err = e as { name?: string; code?: number; message?: string };
+    if (err.name === "PasswordException") {
+      throw err.code === 2
+        ? new PdfOpenError("That password was not accepted.", "wrong-password")
+        : new PdfOpenError("This PDF is password protected.", "password");
+    }
+    throw new PdfOpenError(
+      err.message || "This PDF could not be read.",
+      "corrupt",
+      "The file may be damaged. Try Repair."
+    );
+  }
+}
+
+/** Last resort for a damaged file: let pdf-lib rebuild the object table. */
+export async function repairPdf(bytes: Uint8Array): Promise<Uint8Array> {
+  const doc = await PDFDocument.load(bytes.slice(), {
+    ignoreEncryption: true,
+    throwOnInvalidObject: false,
+    updateMetadata: false,
+  });
+  return doc.save({ useObjectStreams: true });
 }
 
 export async function renderThumbnails(
@@ -222,6 +299,73 @@ export const addPageNumbers = (
     });
   });
 
+/** Trims the visible area. Inset values are points taken off each edge. */
+export const cropPages = (
+  bytes: Uint8Array,
+  pages: number[],
+  inset: { top: number; right: number; bottom: number; left: number }
+) =>
+  mutate(bytes, (doc) => {
+    const all = doc.getPages();
+    for (const n of pages) {
+      const p = all[n - 1];
+      if (!p) continue;
+      const { width, height } = p.getSize();
+      const w = Math.max(20, width - inset.left - inset.right);
+      const h = Math.max(20, height - inset.top - inset.bottom);
+      p.setCropBox(inset.left, inset.bottom, w, h);
+    }
+  });
+
+export const resetCrop = (bytes: Uint8Array) =>
+  mutate(bytes, (doc) => {
+    doc.getPages().forEach((p) => {
+      const { width, height } = p.getSize();
+      p.setCropBox(0, 0, width, height);
+    });
+  });
+
+/** Lossless re-save: object streams on, metadata dropped. */
+export async function optimisePdf(bytes: Uint8Array): Promise<{ bytes: Uint8Array; saved: number }> {
+  const doc = await PDFDocument.load(bytes.slice(), { updateMetadata: false });
+  doc.setTitle(""); doc.setAuthor(""); doc.setSubject("");
+  doc.setKeywords([]); doc.setProducer(""); doc.setCreator("");
+  const out = await doc.save({ useObjectStreams: true });
+  return { bytes: out, saved: Math.max(0, bytes.length - out.length) };
+}
+
+/** Rasterise a page for "export as image" / "convert to PNG". */
+export async function pageToBlob(
+  doc: pdfjsLib.PDFDocumentProxy,
+  pageNum: number,
+  scale: number,
+  type: "image/png" | "image/jpeg"
+): Promise<Blob> {
+  const page = await doc.getPage(pageNum);
+  const vp = page.getViewport({ scale });
+  const c = document.createElement("canvas");
+  c.width = Math.ceil(vp.width);
+  c.height = Math.ceil(vp.height);
+  const ctx = c.getContext("2d")!;
+  if (type === "image/jpeg") {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, c.width, c.height);
+  }
+  await page.render({ canvasContext: ctx, canvas: c, viewport: vp }).promise;
+  return new Promise((res) => c.toBlob((b) => res(b!), type, 0.92));
+}
+
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
 export const addWatermark = (bytes: Uint8Array, text: string, color: string, opacity: number) =>
   mutate(bytes, async (doc) => {
     const font = await doc.embedFont(StandardFonts.HelveticaBold);
@@ -243,6 +387,23 @@ export const addWatermark = (bytes: Uint8Array, text: string, color: string, opa
   });
 
 /* ────────────── baking annotations into the PDF ────────────── */
+
+/** Greedy word wrap against a measured font. */
+export function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
+  const out: string[] = [];
+  for (const para of text.split("\n")) {
+    let line = "";
+    for (const word of para.split(/\s+/).filter(Boolean)) {
+      const next = line ? `${line} ${word}` : word;
+      if (font.widthOfTextAtSize(next, size) > maxWidth && line) {
+        out.push(line);
+        line = word;
+      } else line = next;
+    }
+    out.push(line);
+  }
+  return out.filter((l, i, a) => l || i < a.length - 1);
+}
 
 async function pickFont(doc: PDFDocument, bold?: boolean, italic?: boolean): Promise<PDFFont> {
   const name =
@@ -367,6 +528,67 @@ export async function bakeObjects(bytes: Uint8Array, objs: PdfObj[]): Promise<Ui
         const raw = await fetch(o.dataUrl).then((res) => res.arrayBuffer());
         const img = isPng ? await doc.embedPng(raw) : await doc.embedJpg(raw);
         page.drawImage(img, { x: o.x, y: flip(o.y + o.h), width: o.w, height: o.h });
+        break;
+      }
+      case "redact":
+        // Paints over the area opaquely, then removes nothing else — visual redaction.
+        page.drawRectangle({ x: o.x, y: flip(o.y + o.h), width: o.w, height: o.h, color: rgb(0, 0, 0) });
+        break;
+      case "note": {
+        const side = 18;
+        page.drawRectangle({
+          x: o.x, y: flip(o.y + side), width: side, height: side,
+          color: col, opacity: 0.92, borderColor: rgb(0, 0, 0), borderWidth: 0.5,
+        });
+        let noteFont = fonts.get("b");
+        if (!noteFont) { noteFont = await pickFont(doc, true); fonts.set("b", noteFont); }
+        page.drawText("!", { x: o.x + 7, y: flip(o.y + side) + 5, font: noteFont, size: 10, color: rgb(0.1, 0.1, 0.1) });
+        if (o.text?.trim()) {
+          let body = fonts.get("");
+          if (!body) { body = await pickFont(doc); fonts.set("", body); }
+          const lines = wrapText(o.text, body, 9, 200);
+          const boxH = lines.length * 11 + 8;
+          page.drawRectangle({
+            x: o.x + side + 4, y: flip(o.y + boxH), width: 208, height: boxH,
+            color: col, opacity: 0.25, borderColor: col, borderWidth: 0.5,
+          });
+          lines.forEach((ln, i) => {
+            page.drawText(ln, {
+              x: o.x + side + 8, y: flip(o.y) - 11 - i * 11,
+              font: body!, size: 9, color: rgb(0.1, 0.1, 0.1),
+            });
+          });
+        }
+        break;
+      }
+      case "stamp": {
+        if (!o.text?.trim()) break;
+        let sf = fonts.get("b");
+        if (!sf) { sf = await pickFont(doc, true); fonts.set("b", sf); }
+        const size = o.size ?? 22;
+        const tw = sf.widthOfTextAtSize(o.text, size);
+        const padX = 14, padY = 9;
+        page.drawRectangle({
+          x: o.x, y: flip(o.y + size + padY * 2), width: tw + padX * 2, height: size + padY * 2,
+          borderColor: col, borderWidth: 2.5, color: col, opacity: 0.1,
+        });
+        page.drawText(o.text, {
+          x: o.x + padX, y: flip(o.y + size + padY) + padY * 0.4,
+          font: sf, size, color: col,
+        });
+        break;
+      }
+      case "link": {
+        if (!o.href) break;
+        page.drawRectangle({
+          x: o.x, y: flip(o.y + o.h), width: o.w, height: o.h,
+          borderColor: col, borderWidth: 1, opacity: 0,
+        });
+        page.drawLine({
+          start: { x: o.x, y: flip(o.y + o.h) }, end: { x: o.x + o.w, y: flip(o.y + o.h) },
+          thickness: 1, color: col,
+        });
+        addLinkAnnotation(doc, page, [o.x, flip(o.y + o.h), o.x + o.w, flip(o.y)], o.href);
         break;
       }
     }

@@ -36,7 +36,6 @@ export function EditorPage() {
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [docxContent, setDocxContent] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
-  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [showInsights, setShowInsights] = useState(false);
   const [liveHtml, setLiveHtml] = useState<string>("");
@@ -50,12 +49,20 @@ export function EditorPage() {
     if (doc.storage_path && /\.(docx|doc)$/i.test(doc.storage_path) && !doc.content && !docxContent) {
       void loadDocx(doc.storage_path);
     }
-    if (doc.storage_path && doc.type === "pdf" && !pdfUrl) {
-      void supabase.storage.from("resurect-files").createSignedUrl(doc.storage_path, 3600)
-        .then(({ data }) => { if (data) setPdfUrl(data.signedUrl); });
-    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc]);
+
+  /**
+   * Downloads through the authenticated SDK rather than a signed URL — no expiry,
+   * no CORS, and no URL-encoding problems with spaces or brackets in the filename.
+   */
+  const loadPdf = useCallback(async () => {
+    const path = doc?.storage_path;
+    if (!path) throw new Error("This document has no file attached.");
+    const { data, error } = await supabase.storage.from("resurect-files").download(path);
+    if (error) throw new Error(`Could not download the file: ${error.message}`);
+    return new Uint8Array(await data.arrayBuffer());
+  }, [doc?.storage_path]);
 
   useEffect(() => {
     function onClick(e: MouseEvent) {
@@ -110,8 +117,6 @@ export function EditorPage() {
         contentType: "application/pdf", upsert: true,
       });
     if (error) throw error;
-    const { data } = await supabase.storage.from("resurect-files").createSignedUrl(doc.storage_path, 3600);
-    if (data) setPdfUrl(data.signedUrl);
     save.mutate({ updated_at: new Date().toISOString() });
   }, [doc?.storage_path, save]);
 
@@ -274,7 +279,7 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
       <div className="flex-1 flex overflow-hidden">
         <div className="flex-1 overflow-hidden">
           {doc.type === "pdf" ? (
-            <PdfEditor storageUrl={pdfUrl} fileName={title || "document"} onSaveBytes={savePdfBytes} />
+            <PdfEditor load={doc.storage_path ? loadPdf : null} fileName={title || "document"} onSaveBytes={savePdfBytes} />
           ) : doc.type === "image" ? (
             <ImageViewer storagePath={doc.storage_path} />
           ) : (
