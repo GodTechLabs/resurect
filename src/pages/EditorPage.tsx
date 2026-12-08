@@ -14,10 +14,14 @@ import mammoth from "mammoth";
 import {
   htmlToText, getStats, getReadability, summarise, getKeywords, findIssues, autoClean,
 } from "@/lib/text-tools";
+import { finalHtml } from "@/lib/review";
+import { useAuth } from "@/hooks/useAuth";
 
 type SaveState = "saved" | "saving" | "unsaved";
 
-async function exportAsPdf(el: HTMLElement, title: string) {
+async function exportAsPdf(source: HTMLElement, title: string) {
+  const el = source.cloneNode(true) as HTMLElement;
+  el.innerHTML = finalHtml(source.innerHTML);
   const html2pdf = (await import("html2pdf.js")).default;
   await html2pdf().set({
     margin: [15, 15, 15, 15],
@@ -30,6 +34,8 @@ async function exportAsPdf(el: HTMLElement, title: string) {
 
 export function EditorPage() {
   const { id } = useParams<{ id: string }>();
+  const { user } = useAuth();
+  const [replacement, setReplacement] = useState<{ html: string; version: number } | null>(null);
   const navigate = useNavigate();
   const { doc, isLoading, save } = useDocument(id!);
   const [title, setTitle] = useState("");
@@ -121,7 +127,7 @@ export function EditorPage() {
   }, [doc?.storage_path, save]);
 
   function exportHtml() {
-    const body = liveHtml || doc?.content || "";
+    const body = finalHtml(liveHtml || doc?.content || "");
     const full = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${title}</title>
 <style>body{font-family:Georgia,serif;max-width:800px;margin:3rem auto;padding:0 1rem;line-height:1.7;color:#111}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px}
@@ -131,12 +137,12 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
   }
 
   function exportTxt() {
-    download(htmlToText(liveHtml || doc?.content || ""), `${title || "document"}.txt`, "text/plain");
+    download(htmlToText(finalHtml(liveHtml || doc?.content || "")), `${title || "document"}.txt`, "text/plain");
   }
 
   function exportMarkdown() {
     const el = document.createElement("div");
-    el.innerHTML = liveHtml || doc?.content || "";
+    el.innerHTML = finalHtml(liveHtml || doc?.content || "");
     let md = "";
     el.childNodes.forEach((n) => {
       const e = n as HTMLElement;
@@ -181,6 +187,7 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
     const { html, fixes } = autoClean(liveHtml);
     if (!fixes) { toast.info("Nothing to clean up — the text is already tidy"); return; }
     setLiveHtml(html);
+    setReplacement({ html, version: Date.now() });
     save.mutate({ content: html }, {
       onSuccess: () => { setSaveState("saved"); toast.success(`Fixed ${fixes} issue${fixes > 1 ? "s" : ""}`); },
     });
@@ -286,13 +293,16 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
             <RichTextEditor
               content={docxContent ?? doc.content}
               onChange={handleContentChange}
+              documentId={doc.id}
+              authorName={user?.email?.split("@")[0] ?? "You"}
+              replacement={replacement}
               onExportPdf={(el) => void exportAsPdf(el, title)}
             />
           )}
         </div>
 
         {showInsights && doc.type === "text" && (
-          <InsightsPanel html={liveHtml} onClose={() => setShowInsights(false)} onAutoClean={applyAutoClean} />
+          <InsightsPanel html={finalHtml(liveHtml)} onClose={() => setShowInsights(false)} onAutoClean={applyAutoClean} />
         )}
       </div>
     </div>

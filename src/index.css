@@ -55,3 +55,8 @@ body { margin: 0; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 4px; }
 ::-webkit-scrollbar-thumb:hover { background: #9ca3af; }
+
+/* Review markup */
+.ProseMirror [data-comment-id] { background: #fef3c7; border-bottom: 2px solid #f59e0b; }
+.ProseMirror [data-insertion] { color: #047857; background: #d1fae5; text-decoration: underline; }
+.ProseMirror [data-deletion] { color: #b91c1c; background: #fee2e2; text-decoration: line-through; }

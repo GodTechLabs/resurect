@@ -27,7 +27,7 @@ import {
   Highlighter, Subscript as SubIcon, Superscript as SupIcon, CheckSquare,
   Indent, Outdent, RemoveFormatting, Search, X, ChevronDown, Printer,
   ZoomIn, ZoomOut, Paintbrush2, CaseSensitive, FileStack, Mic, MicOff,
-  ListTree, SeparatorHorizontal, Pilcrow, Settings2,
+  ListTree, SeparatorHorizontal, Pilcrow, Settings2, MessageSquarePlus, PanelRight, PenLine,
 } from "lucide-react";
 import {
   PAGE_SIZES, MARGIN_PRESETS, DEFAULT_SETUP, pageBox, readOutline, buildTocHtml,
@@ -35,12 +35,18 @@ import {
   type PageSetup, type OutlineItem, type CaseMode,
 } from "@/lib/doc-tools";
 import { toast } from "sonner";
+import { CommentMark, InsertionMark, DeletionMark, TrackChanges, finalHtml, removeCommentMark } from "@/lib/review";
+import { ReviewPanel, type Draft } from "@/components/ReviewPanel";
 
 interface Props {
   content: string;
   onChange?: (html: string, wordCount: number) => void;
   onExportPdf?: (editorEl: HTMLElement) => void;
   editable?: boolean;
+  documentId: string;
+  authorName: string;
+  /** Bump the version to push rewritten HTML into the open editor. */
+  replacement?: { html: string; version: number } | null;
 }
 
 const FONTS = [
@@ -100,7 +106,14 @@ function TB({ onClick, active, title, children, disabled, cls }: {
 }
 function Div() { return <div className="w-px h-5 bg-gray-200 dark:bg-gray-700 mx-0.5 shrink-0" />; }
 
-export function RichTextEditor({ content, onChange, onExportPdf, editable = true }: Props) {
+export function RichTextEditor({ content, onChange, onExportPdf, editable = true, documentId, authorName, replacement }: Props) {
+  const [suggesting, setSuggesting] = useState(false);
+  const suggestingRef = useRef(false);
+  suggestingRef.current = suggesting;
+  const authorRef = useRef(authorName);
+  authorRef.current = authorName;
+  const [showReview, setShowReview] = useState(false);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const [font, setFontState] = useState("");
@@ -149,9 +162,14 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
       Link.configure({ openOnClick: false, autolink: true }),
       Placeholder.configure({ placeholder: "Start writing…" }),
       CharacterCount,
+      CommentMark,
+      InsertionMark,
+      DeletionMark,
+      TrackChanges.configure({ isOn: () => suggestingRef.current, author: () => authorRef.current }),
     ],
     content,
     editable,
+    shouldRerenderOnTransaction: true,
     onUpdate({ editor: ed }) {
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(() => {
@@ -267,11 +285,27 @@ table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:4p
 blockquote{border-left:3px solid #ccc;padding-left:1em;color:#555;font-style:italic}
 pre{background:#f5f5f5;padding:.5em;border-radius:4px;white-space:pre-wrap}
 img{max-width:100%}[data-page-break]{page-break-after:always;height:0;margin:0}
-</style></head><body>${runner(header, "top")}${runner(footer, "bottom")}${el.innerHTML}</body></html>`);
+</style></head><body>${runner(header, "top")}${runner(footer, "bottom")}${finalHtml(el.innerHTML)}</body></html>`);
     w.document.close();
     w.focus();
     w.print();
     w.close();
+  }
+
+  useEffect(() => {
+    if (editor && replacement) editor.chain().setMeta("trackSkip", true).setContent(replacement.html).run();
+  }, [editor, replacement]);
+
+  function addComment() {
+    if (!editor) return;
+    const { from, to, empty } = editor.state.selection;
+    if (empty) { toast.info("Select the text you want to comment on"); return; }
+    if (draft) { toast.info("Finish the open comment first"); return; }
+    const anchorId = crypto.randomUUID();
+    const quoted = editor.state.doc.textBetween(from, to, " ").slice(0, 300);
+    editor.chain().setMeta("trackSkip", true).setMark("comment", { id: anchorId }).run();
+    setDraft({ anchorId, quoted });
+    setShowReview(true);
   }
 
   /* ── outline ── */
@@ -350,6 +384,7 @@ img{max-width:100%}[data-page-break]{page-break-after:always;height:0;margin:0}
 
   function doReplaceAll() {
     if (!findVal || !editor) return;
+    if (suggesting) { toast.info("Replace all is not recorded as suggestions. Switch to Editing first."); return; }
     const html = editor.getHTML();
     const regex = new RegExp(findVal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
     const newHtml = html.replace(regex, replaceVal);
@@ -503,6 +538,16 @@ img{max-width:100%}[data-page-break]{page-break-after:always;height:0;margin:0}
         <TB title="Clear formatting" onClick={e => { e.stopPropagation(); editor?.chain().focus().clearNodes().unsetAllMarks().run(); }}>
           <RemoveFormatting className="h-3.5 w-3.5" />
         </TB>
+
+        <TB title="Add comment" onClick={e => { e.stopPropagation(); addComment(); }}><MessageSquarePlus className="h-3.5 w-3.5" /></TB>
+        <TB title="Review panel" active={showReview} onClick={e => { e.stopPropagation(); setShowReview(v => !v); }}><PanelRight className="h-3.5 w-3.5" /></TB>
+        <button type="button" aria-pressed={suggesting} title="Record edits as suggestions"
+          onClick={e => { e.stopPropagation(); setSuggesting(v => !v); if (!suggesting) setShowReview(true); }}
+          className={cn("h-7 px-2 rounded flex items-center gap-1 text-xs border",
+            suggesting ? "bg-emerald-600 border-emerald-600 text-white" : "border-gray-200 dark:border-gray-600 text-gray-600 dark:text-gray-300")}>
+          <PenLine className="h-3 w-3" />{suggesting ? "Suggesting" : "Editing"}
+        </button>
+        <Div />
 
         {/* Change case */}
         <div className="relative" onClick={e => e.stopPropagation()}>
@@ -778,6 +823,10 @@ img{max-width:100%}[data-page-break]{page-break-after:always;height:0;margin:0}
             </div>
           </div>
         </div>
+        {showReview && editor && (
+          <ReviewPanel editor={editor} documentId={documentId} draft={draft}
+            onDraftDone={() => setDraft(null)} onClose={() => { if (draft) removeCommentMark(editor, draft.anchorId); setDraft(null); setShowReview(false); }} />
+        )}
       </div>
 
       {/* ═══ STATUS BAR ═══ */}
