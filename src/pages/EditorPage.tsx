@@ -7,12 +7,23 @@ import { PdfEditor } from "@/components/PdfEditor";
 import { cn } from "@/lib/utils";
 import {
   ArrowLeft, FileText, FileArchive, Image, CheckCircle2, Cloud,
-  Loader2, Download, Share2,
+  Loader2, Download, Share2, ChevronDown,
 } from "lucide-react";
 import { toast } from "sonner";
 import mammoth from "mammoth";
 
 type SaveState = "saved" | "saving" | "unsaved";
+
+async function exportAsPdf(el: HTMLElement, title: string) {
+  const html2pdf = (await import("html2pdf.js")).default;
+  html2pdf().set({
+    margin: [15, 15, 15, 15],
+    filename: `${title || "document"}.pdf`,
+    image: { type: "jpeg", quality: 0.98 },
+    html2canvas: { scale: 2, useCORS: true },
+    jsPDF: { unit: "mm", format: "a4", orientation: "portrait" },
+  }).from(el).save();
+}
 
 export function EditorPage() {
   const { id } = useParams<{ id: string }>();
@@ -23,6 +34,7 @@ export function EditorPage() {
   const [docxContent, setDocxContent] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const [showExport, setShowExport] = useState(false);
   const titleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -108,21 +120,50 @@ export function EditorPage() {
           {saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving…" : "Unsaved"}
         </div>
         <div className="flex items-center gap-2 ml-2">
-          <button
-            onClick={() => {
-              if (doc.type === "text") {
-                const blob = new Blob([doc.content || ""], { type: "text/html" });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url; a.download = `${doc.title || "document"}.html`;
-                document.body.append(a); a.click(); a.remove();
-                setTimeout(() => URL.revokeObjectURL(url), 30000);
-              }
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors">
-            <Download className="h-3.5 w-3.5" />
-            Export
-          </button>
+          <div className="relative">
+            <button onClick={() => setShowExport(v => !v)}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors">
+              <Download className="h-3.5 w-3.5" />
+              Export
+              <ChevronDown className="h-3 w-3" />
+            </button>
+            {showExport && (
+              <div className="absolute right-0 top-9 z-50 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-lg py-1 min-w-[160px]">
+                {doc.type === "text" && (<>
+                  <button type="button" onClick={async () => {
+                    setShowExport(false);
+                    // Find the ProseMirror element
+                    const el = document.querySelector(".ProseMirror") as HTMLElement | null;
+                    if (el) await exportAsPdf(el, doc.title);
+                  }} className="w-full text-left px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-gray-700 flex items-center gap-2">
+                    📄 Export as PDF
+                  </button>
+                  <button type="button" onClick={() => {
+                    setShowExport(false);
+                    const blob = new Blob([doc.content || ""], { type: "text/html" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a"); a.href = url; a.download = `${doc.title || "document"}.html`;
+                    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000);
+                  }} className="w-full text-left px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-gray-700 flex items-center gap-2">
+                    🌐 Export as HTML
+                  </button>
+                  <button type="button" onClick={() => {
+                    setShowExport(false);
+                    const text = document.querySelector(".ProseMirror")?.textContent ?? doc.content ?? "";
+                    const blob = new Blob([text], { type: "text/plain" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a"); a.href = url; a.download = `${doc.title || "document"}.txt`;
+                    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000);
+                  }} className="w-full text-left px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-gray-700 flex items-center gap-2">
+                    📝 Export as TXT
+                  </button>
+                </>)}
+                {doc.type === "pdf" && (
+                  <p className="px-4 py-2 text-xs text-gray-400">Use the PDF toolbar to export.</p>
+                )}
+              </div>
+            )}
+          </div>
           <button className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors">
             <Share2 className="h-3.5 w-3.5" />
             Share
@@ -140,6 +181,7 @@ export function EditorPage() {
           <RichTextEditor
             content={docxContent ?? doc.content}
             onChange={handleContentChange}
+            onExportPdf={(el) => void exportAsPdf(el, doc.title)}
           />
         )}
       </div>

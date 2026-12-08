@@ -23,14 +23,29 @@ export function HomePage() {
   const [creating, setCreating] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  async function newTextDoc() {
+  async function newTextDoc(content = "", titleOverride = "") {
     setCreating(true);
     try {
       const doc = await createDoc.mutateAsync("text");
+      if (content || titleOverride) {
+        await supabase.from("resurect_documents").update({
+          content,
+          ...(titleOverride ? { title: titleOverride } : {}),
+        }).eq("id", doc.id);
+      }
       navigate(`/doc/${doc.id}`);
     } catch { toast.error("Could not create document"); }
     finally { setCreating(false); }
   }
+
+  const TEMPLATES = [
+    { label: "Blank", emoji: "📄", content: "", title: "" },
+    { label: "Resume", emoji: "👤", title: "My Resume", content: `<h1>Your Name</h1><p><strong>Email:</strong> you@email.com · <strong>Phone:</strong> (555) 000-0000 · <strong>Location:</strong> City, State</p><hr/><h2>Summary</h2><p>A brief professional summary highlighting your experience and goals.</p><h2>Experience</h2><h3>Job Title — Company Name</h3><p><em>Jan 2022 – Present</em></p><ul><li>Key achievement or responsibility</li><li>Another key achievement</li></ul><h2>Education</h2><h3>Degree — University Name</h3><p><em>Graduated 2021</em></p><h2>Skills</h2><p>Skill 1 · Skill 2 · Skill 3 · Skill 4</p>` },
+    { label: "Invoice", emoji: "🧾", title: "Invoice #001", content: `<h1>INVOICE</h1><p><strong>Invoice #:</strong> 001 &nbsp;&nbsp; <strong>Date:</strong> ${new Date().toLocaleDateString()}</p><hr/><p><strong>Bill To:</strong><br/>Client Name<br/>Client Address</p><p><strong>From:</strong><br/>Your Name / Company<br/>your@email.com</p><h2>Services</h2><table><tbody><tr><th>Description</th><th>Qty</th><th>Rate</th><th>Amount</th></tr><tr><td>Service Item</td><td>1</td><td>$500</td><td>$500</td></tr></tbody></table><p><strong>Total: $500</strong></p><p><em>Payment due within 30 days. Thank you!</em></p>` },
+    { label: "Meeting Notes", emoji: "📋", title: "Meeting Notes", content: `<h1>Meeting Notes</h1><p><strong>Date:</strong> ${new Date().toLocaleDateString()} &nbsp; <strong>Attendees:</strong> </p><h2>Agenda</h2><ul><li>Topic 1</li><li>Topic 2</li></ul><h2>Discussion</h2><p></p><h2>Action Items</h2><ul data-type="taskList"><li data-type="taskItem" data-checked="false">Action item 1 — Owner</li><li data-type="taskItem" data-checked="false">Action item 2 — Owner</li></ul><h2>Next Meeting</h2><p></p>` },
+    { label: "To-Do List", emoji: "✅", title: "To-Do List", content: `<h1>To-Do List</h1><ul data-type="taskList"><li data-type="taskItem" data-checked="false">First task</li><li data-type="taskItem" data-checked="false">Second task</li><li data-type="taskItem" data-checked="false">Third task</li></ul>` },
+    { label: "Letter", emoji: "✉️", title: "Letter", content: `<p>${new Date().toLocaleDateString()}</p><br/><p>Dear [Recipient Name],</p><br/><p>I am writing to you regarding...</p><br/><p>Please feel free to contact me at any time if you have questions.</p><br/><p>Sincerely,</p><br/><p><strong>[Your Name]</strong></p>` },
+  ];
 
   async function handleFileOpen(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -97,6 +112,20 @@ export function HomePage() {
             Open file (PDF, DOCX, image)
           </button>
           <input ref={fileRef} type="file" accept=".pdf,.docx,.doc,image/*" className="hidden" onChange={(e) => void handleFileOpen(e)} />
+        </div>
+
+        {/* Templates */}
+        <div className="mb-10">
+          <p className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-3">Start from a template</p>
+          <div className="flex flex-wrap gap-2">
+            {TEMPLATES.map((t) => (
+              <button key={t.label} disabled={creating} onClick={() => void newTextDoc(t.content, t.title)}
+                className="flex items-center gap-2 px-3 py-2 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 hover:border-blue-400 dark:hover:border-blue-500 hover:shadow-sm rounded-lg text-sm text-gray-700 dark:text-gray-300 transition-all">
+                <span className="text-base">{t.emoji}</span>
+                {t.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Capability pills */}
