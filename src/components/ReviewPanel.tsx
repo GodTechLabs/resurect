@@ -7,10 +7,12 @@ import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/hooks/useAuth";
 import { cn } from "@/lib/utils";
-import { commentRanges, listChanges, removeCommentMark, resolveChanges, type Change } from "@/lib/review";
+import { canComment, canEdit, type Role } from "@/hooks/useRole";
+import { commentRanges, findQuote, listChanges, removeCommentMark, resolveChanges, type Change } from "@/lib/review";
 
 interface Comment {
   id: string;
+  user_id: string;
   parent_id: string | null;
   anchor_id: string;
   quoted_text: string;
@@ -25,6 +27,7 @@ export interface Draft { anchorId: string; quoted: string }
 interface Props {
   editor: Editor;
   documentId: string;
+  role: Role;
   draft: Draft | null;
   onDraftDone: () => void;
   onClose: () => void;
@@ -32,7 +35,7 @@ interface Props {
 
 const ago = (d: string) => (d ? formatDistanceToNow(new Date(d), { addSuffix: true }) : "");
 
-export function ReviewPanel({ editor, documentId, draft, onDraftDone, onClose }: Props) {
+export function ReviewPanel({ editor, documentId, role, draft, onDraftDone, onClose }: Props) {
   const { user } = useAuth();
   const name = user?.email?.split("@")[0] ?? "You";
   const qc = useQueryClient();
@@ -130,7 +133,8 @@ export function ReviewPanel({ editor, documentId, draft, onDraftDone, onClose }:
             )}
 
             {shown.map((c) => {
-              const range = ranges.get(c.anchor_id);
+              // Commenters cannot write to the document, so their threads locate by quote.
+              const range = ranges.get(c.anchor_id) ?? findQuote(editor, c.quoted_text);
               return (
                 <div key={c.id} className={cn("rounded-xl border border-gray-200 dark:border-gray-700 p-2.5", c.resolved && "opacity-60")}>
                   <button onClick={() => range && jump(range.from, range.to)} disabled={!range}
@@ -143,7 +147,7 @@ export function ReviewPanel({ editor, documentId, draft, onDraftDone, onClose }:
                       <p className="text-xs whitespace-pre-wrap break-words">{m.body}</p>
                     </div>
                   ))}
-                  {!c.resolved && (
+                  {!c.resolved && canComment(role) && (
                     <input value={reply[c.id] ?? ""} onChange={(e) => setReply({ ...reply, [c.id]: e.target.value })} placeholder="Reply…"
                       onKeyDown={(e) => {
                         const body = reply[c.id]?.trim();
@@ -153,17 +157,17 @@ export function ReviewPanel({ editor, documentId, draft, onDraftDone, onClose }:
                       className="w-full text-xs px-2 py-1.5 mb-1.5 rounded-md border border-gray-200 dark:border-gray-600 bg-transparent outline-none focus:border-blue-400" />
                   )}
                   <div className="flex gap-1.5">
-                    <button className={btn} onClick={() => write.mutate(() => supabase.from("resurect_comments").update({ resolved: !c.resolved }).eq("id", c.id))}>
+                    {(canEdit(role) || (c.user_id === user?.id && canComment(role))) && <button className={btn} onClick={() => write.mutate(() => supabase.from("resurect_comments").update({ resolved: !c.resolved }).eq("id", c.id))}>
                       {c.resolved ? <><RotateCcw className="h-3 w-3" /> Reopen</> : <><Check className="h-3 w-3" /> Resolve</>}
-                    </button>
-                    <button className={cn(btn, "text-red-500")} onClick={() => {
+                    </button>}
+                    {(role === "owner" || c.user_id === user?.id) && <button className={cn(btn, "text-red-500")} onClick={() => {
                       if (!window.confirm("Delete this comment and its replies?")) return;
                       write.mutate(() => supabase.from("resurect_comments").delete().eq("id", c.id), {
                         onSuccess: () => removeCommentMark(editor, c.anchor_id),
                       });
                     }}>
                       <Trash2 className="h-3 w-3" /> Delete
-                    </button>
+                    </button>}
                   </div>
                 </div>
               );
@@ -182,10 +186,10 @@ export function ReviewPanel({ editor, documentId, draft, onDraftDone, onClose }:
             <p className="text-xs text-gray-400 text-center py-8">No suggested changes. Switch to Suggesting and type to record some.</p>
           ) : (
             <>
-              <div className="flex gap-1.5">
+              {canEdit(role) && <div className="flex gap-1.5">
                 <button className={cn(btn, "flex-1 justify-center")} onClick={() => resolveChanges(editor, changes, true)}><Check className="h-3 w-3" /> Accept all</button>
                 <button className={cn(btn, "flex-1 justify-center")} onClick={() => resolveChanges(editor, changes, false)}><X className="h-3 w-3" /> Reject all</button>
-              </div>
+              </div>}
               {changes.map((c: Change) => (
                 <div key={`${c.kind}-${c.from}`} className="rounded-xl border border-gray-200 dark:border-gray-700 p-2.5">
                   <p className="text-[10px] text-gray-400 mb-1">{c.author} · {ago(c.date)}</p>
@@ -193,10 +197,10 @@ export function ReviewPanel({ editor, documentId, draft, onDraftDone, onClose }:
                     <span className="font-semibold">{c.kind === "insertion" ? "Added: " : "Deleted: "}</span>
                     <span className={c.kind === "insertion" ? "text-emerald-600" : "text-red-500 line-through"}>{c.text.slice(0, 160)}</span>
                   </button>
-                  <div className="flex gap-1.5">
+                  {canEdit(role) && <div className="flex gap-1.5">
                     <button className={btn} onClick={() => resolveChanges(editor, [c], true)}><Check className="h-3 w-3" /> Accept</button>
                     <button className={btn} onClick={() => resolveChanges(editor, [c], false)}><X className="h-3 w-3" /> Reject</button>
-                  </div>
+                  </div>}
                 </div>
               ))}
             </>

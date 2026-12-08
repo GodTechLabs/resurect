@@ -157,6 +157,17 @@ export function commentRanges(editor: Editor): Map<string, { from: number; to: n
   return map;
 }
 
+export function findQuote(editor: Editor, quote: string): { from: number; to: number } | undefined {
+  let found: { from: number; to: number } | undefined;
+  editor.state.doc.descendants((node, pos) => {
+    if (found || !node.isTextblock || !quote) return !found;
+    const at = node.textBetween(0, node.content.size, "", " ").indexOf(quote);
+    if (at >= 0) found = { from: pos + 1 + at, to: pos + 1 + at + quote.length };
+    return false;
+  });
+  return found;
+}
+
 export function removeCommentMark(editor: Editor, id: string) {
   const type = editor.schema.marks.comment;
   const tr = editor.state.tr.setMeta(SKIP, true);

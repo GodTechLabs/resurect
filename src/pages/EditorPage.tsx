@@ -16,6 +16,8 @@ import {
 } from "@/lib/text-tools";
 import { finalHtml } from "@/lib/review";
 import { useAuth } from "@/hooks/useAuth";
+import { useRole, canEdit } from "@/hooks/useRole";
+import { ShareDialog } from "@/components/ShareDialog";
 
 type SaveState = "saved" | "saving" | "unsaved";
 
@@ -38,6 +40,9 @@ export function EditorPage() {
   const [replacement, setReplacement] = useState<{ html: string; version: number } | null>(null);
   const navigate = useNavigate();
   const { doc, isLoading, save } = useDocument(id!);
+  const role = useRole(doc);
+  const editable = !!role && canEdit(role);
+  const [showShare, setShowShare] = useState(false);
   const [title, setTitle] = useState("");
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [docxContent, setDocxContent] = useState<string | null>(null);
@@ -117,13 +122,13 @@ export function EditorPage() {
   /** Writes the flattened PDF back over the original in storage. */
   const savePdfBytes = useCallback(async (bytes: Uint8Array) => {
     if (!doc?.storage_path) throw new Error("No storage path for this document");
+    await save.mutateAsync({}); // stops here if someone else saved first
     const { error } = await supabase.storage
       .from("resurect-files")
       .update(doc.storage_path, new Blob([bytes.slice() as unknown as BlobPart], { type: "application/pdf" }), {
-        contentType: "application/pdf", upsert: true,
+        contentType: "application/pdf",
       });
     if (error) throw error;
-    save.mutate({ updated_at: new Date().toISOString() });
   }, [doc?.storage_path, save]);
 
   function exportHtml() {
@@ -174,15 +179,6 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
     toast.success(`Downloaded ${filename}`);
   }
 
-  async function shareDoc() {
-    const url = window.location.href;
-    if (navigator.share) {
-      try { await navigator.share({ title: title || "Document", url }); return; } catch { /* cancelled */ }
-    }
-    await navigator.clipboard.writeText(url);
-    toast.success("Link copied — anyone signed in with access can open it");
-  }
-
   function applyAutoClean() {
     const { html, fixes } = autoClean(liveHtml);
     if (!fixes) { toast.info("Nothing to clean up — the text is already tidy"); return; }
@@ -193,7 +189,7 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
     });
   }
 
-  if (isLoading || loadingFile) {
+  if (isLoading || loadingFile || (doc && !role)) {
     return (
       <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900">
         <Loader2 className="h-6 w-6 animate-spin text-blue-500" />
@@ -201,10 +197,10 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
     );
   }
 
-  if (!doc) {
+  if (!doc || !role) {
     return (
       <div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-gray-900 text-gray-500 text-sm gap-2">
-        Document not found.
+        Document not found, or you no longer have access.
         <button className="text-blue-500 underline" onClick={() => navigate("/")}>Go home</button>
       </div>
     );
@@ -224,7 +220,7 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
           <ArrowLeft className="h-4 w-4" />
         </button>
         <div className="shrink-0">{typeIcon[doc.type]}</div>
-        <input type="text" value={title} onChange={(e) => handleTitleChange(e.target.value)}
+        <input type="text" value={title} readOnly={!editable} onChange={(e) => handleTitleChange(e.target.value)}
           className="flex-1 bg-transparent text-sm font-medium text-gray-900 dark:text-white placeholder:text-gray-400 outline-none min-w-0 py-1"
           placeholder="Untitled document" />
 
@@ -275,18 +271,24 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
             )}
           </div>
 
-          <button onClick={() => void shareDoc()}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors">
-            <Share2 className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Share</span>
-          </button>
+          {role === "owner" ? (
+            <button onClick={() => setShowShare(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors">
+              <Share2 className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Share</span>
+            </button>
+          ) : (
+            <span className="text-[11px] px-2 py-1 rounded-full bg-gray-100 dark:bg-gray-800 text-gray-500">
+              {role === "editor" ? "Can edit" : role === "commenter" ? "Can comment" : "View only"}
+            </span>
+          )}
         </div>
       </header>
 
       <div className="flex-1 flex overflow-hidden">
         <div className="flex-1 overflow-hidden">
           {doc.type === "pdf" ? (
-            <PdfEditor load={doc.storage_path ? loadPdf : null} fileName={title || "document"} onSaveBytes={savePdfBytes} />
+            <PdfEditor load={doc.storage_path ? loadPdf : null} fileName={title || "document"} onSaveBytes={editable ? savePdfBytes : undefined} />
           ) : doc.type === "image" ? (
             <ImageViewer storagePath={doc.storage_path} />
           ) : (
@@ -294,6 +296,7 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
               content={docxContent ?? doc.content}
               onChange={handleContentChange}
               documentId={doc.id}
+              role={role}
               authorName={user?.email?.split("@")[0] ?? "You"}
               replacement={replacement}
               onExportPdf={(el) => void exportAsPdf(el, title)}
@@ -301,8 +304,10 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
           )}
         </div>
 
+        {showShare && <ShareDialog documentId={doc.id} onClose={() => setShowShare(false)} />}
+
         {showInsights && doc.type === "text" && (
-          <InsightsPanel html={finalHtml(liveHtml)} onClose={() => setShowInsights(false)} onAutoClean={applyAutoClean} />
+          <InsightsPanel html={finalHtml(liveHtml)} onClose={() => setShowInsights(false)} onAutoClean={editable ? applyAutoClean : undefined} />
         )}
       </div>
     </div>
@@ -311,7 +316,7 @@ blockquote{border-left:3px solid #3b82f6;padding-left:1rem;color:#555;font-style
 
 /* ───────────────────────── Insights panel ───────────────────────── */
 
-function InsightsPanel({ html, onClose, onAutoClean }: { html: string; onClose: () => void; onAutoClean: () => void }) {
+function InsightsPanel({ html, onClose, onAutoClean }: { html: string; onClose: () => void; onAutoClean?: () => void }) {
   const [tab, setTab] = useState<"overview" | "summary" | "issues">("overview");
   const text = htmlToText(html);
   const stats = getStats(text);
@@ -426,8 +431,8 @@ function InsightsPanel({ html, onClose, onAutoClean }: { html: string; onClose: 
                     <p className="text-[11px] opacity-80 mt-0.5 leading-snug">{it.detail}</p>
                   </div>
                 ))}
-                <button onClick={onAutoClean}
-                  className="w-full flex items-center justify-center gap-1.5 py-2.5 text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white rounded-lg transition-colors">
+                <button onClick={onAutoClean} disabled={!onAutoClean}
+                  className="w-full flex items-center justify-center gap-1.5 py-2.5 text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white rounded-lg transition-colors disabled:opacity-40">
                   <Wand2 className="h-3.5 w-3.5" /> Auto-fix what's safe
                 </button>
                 <p className="text-[10px] text-gray-400 text-center leading-snug">

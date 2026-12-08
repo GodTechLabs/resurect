@@ -181,6 +181,7 @@ export function HomePage() {
   function DocCard({ doc }: { doc: (typeof documents)[0] }) {
     const isDeleting = deleteConfirm === doc.id;
     const isStarred = starred.has(doc.id);
+    const shared = doc.user_id !== user?.id;
     if (viewMode === "list") {
       return (
         <div className="group flex items-center gap-3 px-4 py-3 bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-blue-300 dark:hover:border-blue-600 hover:shadow-sm cursor-pointer transition-all"
@@ -188,7 +189,7 @@ export function HomePage() {
           <div className="shrink-0">{TYPE_ICON[doc.type]}</div>
           <div className="flex-1 min-w-0">
             <span className={cn("font-medium text-sm text-gray-900 dark:text-white truncate block", !doc.title && "italic text-gray-400")}>
-              {doc.title || "Untitled"}
+              {doc.title || "Untitled"}{shared && <span className="ml-1.5 text-[10px] font-semibold text-emerald-600">Shared</span>}
             </span>
             <span className="text-xs text-gray-400">{TYPE_LABEL[doc.type]}{doc.word_count > 0 ? ` · ${doc.word_count} words` : ""} · {formatDistanceToNow(new Date(doc.updated_at), { addSuffix: true })}</span>
           </div>
@@ -197,7 +198,7 @@ export function HomePage() {
               className={cn("p-1.5 rounded-lg transition-colors", isStarred ? "text-amber-400" : "text-gray-300 hover:text-amber-400")}>
               <Star className="h-3.5 w-3.5" fill={isStarred ? "currentColor" : "none"} />
             </button>
-            <button onClick={(e) => void confirmDelete(doc.id, e)}
+            <button hidden={shared} onClick={(e) => void confirmDelete(doc.id, e)}
               className={cn("p-1.5 rounded-lg transition-colors", isDeleting ? "bg-red-100 text-red-600" : "text-gray-300 hover:text-red-500")}>
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -215,7 +216,7 @@ export function HomePage() {
         </div>
         <div className="p-3">
           <h3 className={cn("font-medium text-sm text-gray-900 dark:text-white truncate mb-1", !doc.title && "text-gray-400 italic")}>
-            {doc.title || "Untitled"}
+            {doc.title || "Untitled"}{shared && <span className="ml-1.5 text-[10px] font-semibold text-emerald-600">Shared</span>}
           </h3>
           <div className="flex items-center gap-1.5">
             {TYPE_ICON[doc.type]}
@@ -228,7 +229,7 @@ export function HomePage() {
             className={cn("p-1.5 bg-white dark:bg-gray-700 rounded-lg shadow border border-gray-200 dark:border-gray-600 transition-colors", isStarred ? "text-amber-400" : "hover:text-amber-400 text-gray-400")}>
             <Star className="h-3.5 w-3.5" fill={isStarred ? "currentColor" : "none"} />
           </button>
-          <button onClick={(e) => void confirmDelete(doc.id, e)}
+          <button hidden={shared} onClick={(e) => void confirmDelete(doc.id, e)}
             className={cn("p-1.5 bg-white dark:bg-gray-700 rounded-lg shadow border border-gray-200 dark:border-gray-600 transition-colors", isDeleting ? "bg-red-100 dark:bg-red-900 text-red-600 border-red-300" : "hover:text-red-500 text-gray-400")}>
             <Trash2 className="h-3.5 w-3.5" />
           </button>

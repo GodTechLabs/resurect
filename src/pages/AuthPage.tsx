@@ -14,7 +14,7 @@ export function AuthPage() {
   const [error, setError] = useState("");
   const [sent, setSent] = useState(false);
 
-  if (user) return <Navigate to="/" replace />;
+  if (user) return <Navigate to={sessionStorage.getItem("resurect-return") ?? "/"} replace />;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();

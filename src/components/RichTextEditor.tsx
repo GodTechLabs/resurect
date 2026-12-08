@@ -37,12 +37,13 @@ import {
 import { toast } from "sonner";
 import { CommentMark, InsertionMark, DeletionMark, TrackChanges, finalHtml, removeCommentMark } from "@/lib/review";
 import { ReviewPanel, type Draft } from "@/components/ReviewPanel";
+import { canEdit, canComment, type Role } from "@/hooks/useRole";
 
 interface Props {
   content: string;
   onChange?: (html: string, wordCount: number) => void;
   onExportPdf?: (editorEl: HTMLElement) => void;
-  editable?: boolean;
+  role: Role;
   documentId: string;
   authorName: string;
   /** Bump the version to push rewritten HTML into the open editor. */
@@ -106,7 +107,8 @@ function TB({ onClick, active, title, children, disabled, cls }: {
 }
 function Div() { return <div className="w-px h-5 bg-gray-200 dark:bg-gray-700 mx-0.5 shrink-0" />; }
 
-export function RichTextEditor({ content, onChange, onExportPdf, editable = true, documentId, authorName, replacement }: Props) {
+export function RichTextEditor({ content, onChange, onExportPdf, role, documentId, authorName, replacement }: Props) {
+  const editable = canEdit(role);
   const [suggesting, setSuggesting] = useState(false);
   const suggestingRef = useRef(false);
   suggestingRef.current = suggesting;
@@ -171,6 +173,7 @@ export function RichTextEditor({ content, onChange, onExportPdf, editable = true
     editable,
     shouldRerenderOnTransaction: true,
     onUpdate({ editor: ed }) {
+      if (!editable) return;
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(() => {
         const words = (ed.storage.characterCount?.words?.() as number | undefined) ?? 0;
@@ -395,8 +398,29 @@ img{max-width:100%}[data-page-break]{page-break-after:always;height:0;margin:0}
 
   if (!editable) {
     return (
-      <div className="prose prose-sm max-w-none px-12 py-10 text-gray-900 dark:text-gray-100">
-        <EditorContent editor={editor} />
+      <div className="flex flex-col h-full">
+        <div className="flex items-center gap-2 px-3 py-1.5 border-b border-gray-200 dark:border-gray-700 text-xs text-gray-500">
+          {canComment(role) && (
+            <button onClick={addComment} className="flex items-center gap-1 px-2 py-1 rounded border border-gray-200 dark:border-gray-600">
+              <MessageSquarePlus className="h-3.5 w-3.5" /> Comment
+            </button>
+          )}
+          <button onClick={() => setShowReview(v => !v)} className="flex items-center gap-1 px-2 py-1 rounded border border-gray-200 dark:border-gray-600">
+            <PanelRight className="h-3.5 w-3.5" /> Comments
+          </button>
+        </div>
+        <div className="flex-1 flex overflow-hidden">
+          <div ref={editorRef} className="flex-1 overflow-auto bg-gray-100 dark:bg-gray-950 py-8 px-4">
+            <div className="mx-auto max-w-[816px] min-h-full bg-white text-gray-900 shadow-lg px-6 sm:px-24 py-16">
+              <EditorContent editor={editor} />
+            </div>
+          </div>
+          {showReview && editor && (
+            <ReviewPanel editor={editor} documentId={documentId} role={role} draft={draft}
+              onDraftDone={() => setDraft(null)}
+              onClose={() => { if (draft) removeCommentMark(editor, draft.anchorId); setDraft(null); setShowReview(false); }} />
+          )}
+        </div>
       </div>
     );
   }
@@ -824,7 +848,7 @@ img{max-width:100%}[data-page-break]{page-break-after:always;height:0;margin:0}
           </div>
         </div>
         {showReview && editor && (
-          <ReviewPanel editor={editor} documentId={documentId} draft={draft}
+          <ReviewPanel editor={editor} documentId={documentId} role={role} draft={draft}
             onDraftDone={() => setDraft(null)} onClose={() => { if (draft) removeCommentMark(editor, draft.anchorId); setDraft(null); setShowReview(false); }} />
         )}
       </div>
