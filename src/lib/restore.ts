@@ -1,4 +1,5 @@
 import { supabase } from "@/lib/supabase";
+import { clean, edgeColour, estimateSkew, findPage } from "@/lib/exact";
 
 export interface RestoreOptions {
   mode: "gentle" | "standard" | "deep";
@@ -159,65 +160,46 @@ export async function aiTranscribe(image: Blob): Promise<string> {
 
 /* ───────── Exact engine (on this device, only adjusts pixels) ───────── */
 
+function turned(c: HTMLCanvasElement, deg: number, fill: string) {
+  const t = (deg * Math.PI) / 180, cos = Math.abs(Math.cos(t)), sin = Math.abs(Math.sin(t));
+  const out = document.createElement("canvas");
+  out.width = Math.round(c.width * cos + c.height * sin);
+  out.height = Math.round(c.width * sin + c.height * cos);
+  const ctx = out.getContext("2d")!;
+  ctx.fillStyle = fill;
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate(t);
+  ctx.drawImage(c, -c.width / 2, -c.height / 2);
+  return out;
+}
+
 export async function exactRestore(src: string, o: Settings): Promise<string> {
-  const c = await toCanvas(src, o.quality === "medium" ? 1600 : o.quality === "high" ? 2200 : 3000);
-  const ctx = c.getContext("2d", { willReadFrequently: true })!;
-  const { width: w, height: h } = c;
-  const img = ctx.getImageData(0, 0, w, h);
-  const d = img.data;
-
-  // Estimate the paper (lighting, shadows, yellowing) as the brightest colour in each tile.
-  const tile = Math.max(16, Math.round(Math.max(w, h) / 60));
-  const gw = Math.ceil(w / tile), gh = Math.ceil(h / tile);
-  const bg = new Float32Array(gw * gh * 3);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const g = (Math.floor(y / tile) * gw + Math.floor(x / tile)) * 3, p = (y * w + x) * 4;
-    for (let k = 0; k < 3; k++) if (d[p + k] > bg[g + k]) bg[g + k] = d[p + k];
-  }
-  const at = (x: number, y: number, k: number) => {
-    const fx = Math.min(gw - 1, Math.max(0, x / tile - 0.5)), fy = Math.min(gh - 1, Math.max(0, y / tile - 0.5));
-    const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(gw - 1, x0 + 1), y1 = Math.min(gh - 1, y0 + 1);
-    const dx = fx - x0, dy = fy - y0;
-    const v = (i: number, j: number) => bg[(j * gw + i) * 3 + k];
-    return (v(x0, y0) * (1 - dx) + v(x1, y0) * dx) * (1 - dy) + (v(x0, y1) * (1 - dx) + v(x1, y1) * dx) * dy;
+  let c = await toCanvas(src, o.quality === "medium" ? 1600 : o.quality === "high" ? 2200 : 3000);
+  const read = (cv: HTMLCanvasElement) => {
+    const ctx = cv.getContext("2d", { willReadFrequently: true })!;
+    return ctx.getImageData(0, 0, cv.width, cv.height);
   };
-  const paperTone = [0, 1, 2].map((k) => {
-    const values = Array.from({ length: gw * gh }, (_, i) => bg[i * 3 + k]).sort((a, b) => a - b);
-    return values[Math.floor(values.length / 2)];
-  });
 
-  const contrast = { gentle: 1.08, standard: 1.3, deep: 1.6 }[o.mode];
-  const flatten = o.removeStains ? 1 : 0.35;
-  const target = o.paper === "white" ? [255, 255, 255] : o.paper === "cream" ? [250, 243, 224] : paperTone;
-
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const p = (y * w + x) * 4;
-    const px = [0, 1, 2].map((k) => {
-      const paper = Math.max(40, paperTone[k] * (1 - flatten) + at(x, y, k) * flatten);
-      // ink is darkness relative to the paper around it
-      const light = Math.min(1, d[p + k] / paper);
-      return Math.max(0, 1 - (1 - light) * contrast);
-    });
-    const grey = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
-    for (let k = 0; k < 3; k++) {
-      let v = o.colorMode === "original" ? px[k] : grey;
-      if (o.colorMode === "bw") v = Math.min(1, Math.max(0, (grey - 0.72) * 6 + 0.5));
-      d[p + k] = v * target[k];
+  if (o.straighten) {
+    const tilt = estimateSkew(read(c));
+    if (tilt) {
+      const [r, g, b] = edgeColour(read(c));
+      c = turned(c, -tilt, `rgb(${r},${g},${b})`);
+    }
+    const box = findPage(read(c));
+    if (box) {
+      const cropped = document.createElement("canvas");
+      cropped.width = box.w;
+      cropped.height = box.h;
+      cropped.getContext("2d")!.drawImage(c, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+      c = cropped;
     }
   }
 
-  const amount = { gentle: 0, standard: 0.5, deep: 0.9 }[o.mode];
-  if (amount) {
-    const copy = d.slice();
-    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-      const p = (y * w + x) * 4;
-      for (let k = 0; k < 3; k++) {
-        const avg = (copy[p + k - 4] + copy[p + k + 4] + copy[p + k - w * 4] + copy[p + k + w * 4]) / 4;
-        d[p + k] = copy[p + k] + (copy[p + k] - avg) * amount;
-      }
-    }
-  }
-  ctx.putImageData(img, 0, 0);
+  const img = read(c);
+  clean(img, { strength: o.mode, colorMode: o.colorMode, paper: o.paper, removeStains: o.removeStains });
+  c.getContext("2d")!.putImageData(img, 0, 0);
   return c.toDataURL("image/png");
 }
 

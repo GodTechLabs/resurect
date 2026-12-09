@@ -303,7 +303,7 @@ export function RestorePage() {
                   <Chips value={current.orientation} onChange={(v) => patch(current.id, { orientation: v })} items={[["portrait", "Portrait"], ["landscape", "Landscape"], ["square", "Square"]]} />
                 </Field>
               )}
-              <Toggle label="Straighten & crop" hint="AI rebuild only" checked={opts.straighten} disabled={exact} onChange={(v) => set("straighten", v)} />
+              <Toggle label="Straighten & crop" hint="Fixes tilt and dark borders" checked={opts.straighten} onChange={(v) => set("straighten", v)} />
               <Toggle label="Remove stains & creases" hint="Folds, yellowing, shadows" checked={opts.removeStains} onChange={(v) => set("removeStains", v)} />
               <Toggle label="Remove stray marks" hint="AI rebuild only. Signatures are kept" checked={opts.removeHandMarks} disabled={exact} onChange={(v) => set("removeHandMarks", v)} />
             </div>
