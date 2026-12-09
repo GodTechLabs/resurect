@@ -111,7 +111,7 @@ export interface CleanOptions {
 }
 
 /** Lighting and stain map: the paper's own brightness near every pixel, ignoring ink. */
-function paperMap(px: Pixels) {
+export function paperMap(px: Pixels) {
   const { data: d, width: w, height: h } = px;
   const tile = Math.max(12, Math.round(Math.max(w, h) / 70));
   const gw = Math.ceil(w / tile), gh = Math.ceil(h / tile);
