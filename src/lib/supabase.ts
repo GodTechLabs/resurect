@@ -1,12 +1,13 @@
 import { createClient } from "@supabase/supabase-js";
 
-// Shared with GTL — same project, same users
+// Resurect's own project. Accounts live in GODTech and arrive through "Sign in with GODTech".
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL as string;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
-    storageKey: "gtl-auth", // same key as GTL so session is shared
+    storageKey: "resurect-auth",
+    flowType: "pkce",
     autoRefreshToken: true,
     persistSession: true,
   },
