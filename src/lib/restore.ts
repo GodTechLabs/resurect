@@ -288,7 +288,7 @@ function layoutHtml(words: Word[]): string {
     }
     const line = lines[i];
     const text = line.cells.map((c) => esc(c.text)).join("&emsp;&emsp;");
-    if (line.y1 - line.y0 > typical * 1.6 && text.length < 80) { flush(); html += `<h2>${text}</h2>`; }
+    if (line.y1 - line.y0 > typical * 1.6 && text.length < 80 && /p{L}{3}/u.test(text)) { flush(); html += `<h2>${text}</h2>`; }
     else {
       if (line.y0 - bottom > typical * 0.9) flush();
       para.push(text);
