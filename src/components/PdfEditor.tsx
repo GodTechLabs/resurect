@@ -7,6 +7,7 @@ import {
   Settings, Undo2, Redo2, Save, X, Loader2, ArrowUp, ArrowDown, Droplet, Hash,
   FilePlus, Check, Eraser, StickyNote, Stamp, Link2, PenLine, EyeOff, Crop,
   Gauge, FileImage, Moon, Sun, MoveUp, MoveDown, Lock, Wrench, MoveHorizontal,
+  AlignLeft, AlignCenter, AlignRight,
 } from "lucide-react";
 import { useLocation } from "react-router-dom";
 import { toast } from "sonner";
@@ -51,7 +52,14 @@ const STAMPS = ["APPROVED", "DRAFT", "CONFIDENTIAL", "REVIEWED", "URGENT", "PAID
 const CSS_FONT: Record<FontName, string> = {
   sans: "Helvetica, Arial, sans-serif", serif: "'Times New Roman', Times, serif", mono: "'Courier New', Courier, monospace",
 };
-const signature_ = (o: PdfObj) => [o.x, o.y, o.text?.trim(), o.size, !!o.bold, !!o.italic, o.font ?? "sans"].join("|");
+const signature_ = (o: PdfObj) => [o.x, o.y, o.text?.trim(), o.size, !!o.bold, !!o.italic, o.font ?? "sans", o.color].join("|");
+
+/** Width of typed text in PDF points. */
+function textWidth(o: PdfObj, text = o.text ?? "") {
+  const ctx = document.createElement("canvas").getContext("2d")!;
+  ctx.font = `${o.italic ? "italic " : ""}${o.bold ? "bold " : ""}100px ${CSS_FONT[o.font ?? "sans"]}`;
+  return Math.max(0, ...text.split("\n").map((l) => ctx.measureText(l).width)) * (o.size ?? 14) / 100;
+}
 
 const OCR_LANGS = [
   { code: "eng", label: "English" }, { code: "fra", label: "French" },
@@ -251,6 +259,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     setSelected(null);
     setObjs(to.objs);
     if (to.bytes === bytes) { setDirty(true); return; }
+    setLines({});
     // The file itself changed since then: put that version back, and save it if nothing is pending.
     await run("Restoring", async () => {
       await adopt(to.bytes);
@@ -277,6 +286,15 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
       if (t.isContentEditable || t.tagName === "INPUT" || t.tagName === "TEXTAREA") return;
       if ((e.key === "Delete" || e.key === "Backspace") && selected) { e.preventDefault(); removeObj(selected); }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+      const nudged = objs.find((o) => o.id === selected && o.kind === "text");
+      if (nudged && e.key.startsWith("Arrow")) {
+        e.preventDefault();
+        const step = e.shiftKey ? 5 : 0.5;
+        updateObj(nudged.id, {
+          x: nudged.x + (e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0),
+          y: nudged.y + (e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0),
+        });
+      }
       if (e.key === "Escape") { setSelected(null); setTool("select"); }
       if (e.key === "PageDown") goToPage(Math.min(pageCount, page + 1));
       if (e.key === "PageUp") goToPage(Math.max(1, page - 1));
@@ -328,9 +346,8 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
 
   /** Covers the printed line with paper colour and puts editable text in its place. */
   function editLine(pageNum: number, line: TextLine) {
-    const pad = line.h * 0.12;
-    const cover: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "cover", group: `${pageNum}:${line.x}:${line.y}`, x: line.x - pad, y: line.y - pad, w: line.w + pad * 2, h: line.h + pad * 2, color: line.paper };
-    const text: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "text", x: line.x, y: line.baseline - line.size, w: line.w, h: line.size * 1.4, color: line.ink, text: line.text, size: line.size, font, group: cover.group };
+    const cover: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "cover", group: `${pageNum}:${line.x}:${line.y}`, ...line.cover, color: line.paper };
+    const text: PdfObj = { id: crypto.randomUUID(), page: pageNum, kind: "text", x: line.x, y: line.baseline - line.size, w: line.w, h: line.size * 1.4, color: line.ink, text: line.text, size: line.size, font, group: cover.group, box: { x: line.x, w: line.w } };
     text.original = signature_(text);
     commit([...objs, cover, text]);
     setSelected(text.id);
@@ -340,7 +357,7 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
   function hitTest(pageNum: number, x: number, y: number) {
     for (let i = objs.length - 1; i >= 0; i--) {
       const o = objs[i];
-      if (o.page !== pageNum) continue;
+      if (o.page !== pageNum || o.kind === "cover") continue;
       if (o.kind === "stroke" && o.points) {
         if (o.points.some((p) => Math.hypot(p.x - x, p.y - y) < 8)) return o;
         continue;
@@ -562,11 +579,15 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     const out = await flatten();
     if (!out || !onSaveBytes) return;
     await onSaveBytes(out);
-    const kept = Object.fromEntries(Object.entries(lines).map(([n, list]) => [n, list.map((l) => {
+    const kept = Object.fromEntries(Object.entries(lines).map(([n, list]) => [n, list.flatMap((l) => {
       const o = objs.find((v) => v.kind === "text" && v.group === `${n}:${l.x}:${l.y}`);
-      if (!o) return l;
-      const size = o.size ?? l.size;
-      return { ...l, text: o.text?.trim() ?? "", size, w: Math.max(l.w, (o.text?.length ?? 0) * size * 0.55) };
+      if (!o || o.original === signature_(o)) return [l];
+      const text = o.text?.trim() ?? "";
+      if (!text) return [];
+      // the clickable box and its patch move to wherever the words are now
+      const size = o.size ?? l.size, w = textWidth(o), baseline = o.y + size;
+      const y = baseline - size * 0.8;
+      return [{ ...l, x: o.x, y, w, h: size, baseline, size, text, ink: o.color, cover: { x: o.x - 1, y: y - size * 0.1, w: w + 2, h: size * 1.2 } }];
     })]));
     await adopt(out);
     setLines(kept);
@@ -1171,13 +1192,25 @@ function PageView({
             style={{ left: l.x * scale, top: l.y * scale, width: l.w * scale, height: l.h * scale }} />
         ))}
 
-        {objs.filter((o) => o.kind === "text").map((o) => (
-          <div key={o.id} className={cn("absolute group", selected === o.id && "ring-2 ring-blue-500")}
+        {objs.filter((o) => o.kind === "text").map((o) => {
+          const size = o.size ?? 14;
+          const right = o.x + textWidth(o), top = o.y + size * 0.25, bottom = o.y + size;
+          const clash = lines?.some((l) => Math.min(right, l.x + l.w) - Math.max(o.x, l.x) > 1.5
+            && Math.min(bottom, l.y + l.h) - Math.max(top, l.y) > Math.min(size, l.h) * 0.3);
+          const nudge = (dx: number, dy: number) => onUpdate(o.id, { x: o.x + dx, y: o.y + dy });
+          const tool_ = (on?: boolean) => cn("h-6 min-w-6 px-1 rounded flex items-center justify-center", on ? "bg-blue-100 text-blue-700" : "hover:bg-gray-100 text-gray-700");
+          return (
+          <div key={o.id} className={cn("absolute group", selected === o.id && (clash ? "ring-2 ring-red-500" : "ring-2 ring-blue-500"))}
             style={{ left: o.x * scale, top: o.y * scale, minWidth: 40 }}
             onPointerDown={(e) => { e.stopPropagation(); onSelect(o.id); }}>
             <div id={`t-${o.id}`} contentEditable suppressContentEditableWarning data-ph="Type…"
               onBlur={(e) => onUpdate(o.id, { text: e.currentTarget.innerText })}
               onKeyDown={(e) => {
+                if (e.altKey && e.key.startsWith("Arrow")) {
+                  e.preventDefault();
+                  nudge(e.key === "ArrowLeft" ? -0.5 : e.key === "ArrowRight" ? 0.5 : 0, e.key === "ArrowUp" ? -0.5 : e.key === "ArrowDown" ? 0.5 : 0);
+                  return;
+                }
                 if (e.key !== "Escape" && !(e.key === "Enter" && !e.shiftKey)) return;
                 e.preventDefault(); e.stopPropagation();
                 e.currentTarget.blur();
@@ -1194,20 +1227,40 @@ function PageView({
             </div>
             {selected === o.id && (
               <>
-                <div className="absolute -top-6 left-0 flex items-center gap-1 whitespace-nowrap">
-                  <div title="Drag to move"
+                <div onPointerDown={(e) => e.stopPropagation()}
+                  className={cn("absolute z-20 w-max flex items-center gap-0.5 whitespace-nowrap rounded-lg border border-gray-200 bg-white p-1 shadow-lg text-xs",
+                    o.y * scale < 90 ? "top-full mt-1" : "bottom-full mb-1")}
+                  style={{ left: Math.min(0, W - o.x * scale - 440) }}>
+                  <div title="Drag to move (arrow keys nudge; hold Alt while typing)"
                     onPointerDown={(e) => { e.stopPropagation(); const p = pos(e); startDrag(o.id, p.x - o.x, p.y - o.y); }}
-                    className="px-1.5 h-5 bg-blue-500 text-white text-[10px] rounded cursor-move flex items-center">⠿ move</div>
+                    className="px-1.5 h-6 bg-blue-500 text-white rounded cursor-move flex items-center">⠿</div>
+                  <select aria-label="Text font" value={o.font ?? "sans"} onChange={(e) => onUpdate(o.id, { font: e.target.value as FontName })}
+                    className="h-6 rounded border border-gray-200 bg-white text-gray-700">
+                    <option value="sans">Arial</option><option value="serif">Times</option><option value="mono">Courier</option>
+                  </select>
+                  <button className={tool_()} title="Smaller" aria-label="Smaller" onClick={() => onUpdate(o.id, { size: Math.max(4, size - 0.5), y: o.y + 0.5 })}>A−</button>
+                  <span className="w-7 text-center text-gray-500">{Math.round(size * 10) / 10}</span>
+                  <button className={tool_()} title="Bigger" aria-label="Bigger" onClick={() => onUpdate(o.id, { size: size + 0.5, y: o.y - 0.5 })}>A+</button>
+                  <button className={tool_(o.bold)} title="Bold" aria-label="Bold" onClick={() => onUpdate(o.id, { bold: !o.bold })}><Bold className="h-3.5 w-3.5" /></button>
+                  <button className={tool_(o.italic)} title="Italic" aria-label="Italic" onClick={() => onUpdate(o.id, { italic: !o.italic })}><Italic className="h-3.5 w-3.5" /></button>
+                  <input type="color" aria-label="Text colour" title="Text colour" value={o.color} onChange={(e) => onUpdate(o.id, { color: e.target.value })}
+                    className="h-6 w-6 cursor-pointer border-0 bg-transparent p-0" />
+                  {o.box && ([["Left", AlignLeft, 0], ["Centre", AlignCenter, 0.5], ["Right", AlignRight, 1]] as const).map(([name, Icon, k]) => (
+                    <button key={name} className={tool_()} title={`Align ${name.toLowerCase()}`} aria-label={`Align ${name.toLowerCase()}`}
+                      onClick={() => onUpdate(o.id, { x: o.box!.x + (o.box!.w - textWidth(o)) * k })}><Icon className="h-3.5 w-3.5" /></button>
+                  ))}
                   <button onPointerDown={(e) => e.stopPropagation()} onClick={onDone} title="Save and close (Enter)"
                     className="px-2 h-6 bg-emerald-600 text-white text-xs font-semibold rounded flex items-center gap-1"><Check className="h-3.5 w-3.5" /> Save</button>
                   <button onPointerDown={(e) => e.stopPropagation()} onClick={() => onRemove(o.id)}
                     title={o.group ? "Put the original back" : "Delete"} aria-label={o.group ? "Put the original back" : "Delete"}
-                    className="h-5 w-5 bg-red-500 text-white rounded flex items-center justify-center"><X className="h-3 w-3" /></button>
+                    className="h-6 w-6 bg-red-500 text-white rounded flex items-center justify-center"><X className="h-3 w-3" /></button>
+                  {clash && <span role="alert" className="px-1 font-semibold text-red-600">Overlaps other text</span>}
                 </div>
               </>
             )}
           </div>
-        ))}
+          );
+        })}
 
         {objs.filter((o) => o.kind === "image").map((o) => (
           <div key={o.id} className={cn("absolute", selected === o.id && "ring-2 ring-blue-500")}

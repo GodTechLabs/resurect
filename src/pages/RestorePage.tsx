@@ -322,9 +322,10 @@ export function RestorePage() {
                 className="w-full flex items-center justify-center gap-2 rounded-xl bg-blue-600 text-white font-semibold py-2.5 disabled:opacity-40">
                 <FileText className="h-4 w-4" /> Edit this file in Resurect
               </button>
-              <button type="button" disabled={!!busy} onClick={() => void openInEditor()} className="w-full text-xs text-blue-500 hover:underline disabled:opacity-40">
-                Or open just the words as a text document
+              <button type="button" disabled={!!busy} onClick={() => void openInEditor()} className="w-full flex items-center justify-center gap-2 rounded-xl border border-blue-300 text-blue-600 font-semibold py-2.5 disabled:opacity-40">
+                <FileText className="h-4 w-4" /> Editable document (real text)
               </button>
+              <p className="text-[11px] text-gray-400">Type freely, no patches. The layout will differ, so check names and numbers against the page.</p>
               <div className="flex gap-2">
                 <select value={format} onChange={(e) => setFormat(e.target.value as Format)} aria-label="Download format"
                   className="flex-1 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-sm px-2">

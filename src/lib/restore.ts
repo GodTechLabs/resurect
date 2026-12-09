@@ -226,14 +226,75 @@ export async function exactRestore(src: string, o: Settings): Promise<string> {
 export async function ocrPages(srcs: string[], onProgress: (m: string) => void): Promise<string[]> {
   const { createWorker } = await import("tesseract.js");
   const worker = await createWorker("eng");
-  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
   try {
     const out: string[] = [];
     for (const [i, src] of srcs.entries()) {
       onProgress(`Reading page ${i + 1} of ${srcs.length}…`);
-      const { data } = await worker.recognize(src);
-      out.push(data.text.split(/\n\s*\n/).filter((p) => p.trim()).map((p) => `<p>${esc(p.trim()).replace(/\n/g, "<br>")}</p>`).join(""));
+      const { data } = await worker.recognize(src, {}, { blocks: true });
+      const words = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines.flatMap((l) => l.words)));
+      out.push(layoutHtml(words.filter((w) => w.text.trim() && w.confidence > 20)));
     }
     return out;
   } finally { await worker.terminate(); }
+}
+
+type Word = { text: string; bbox: { x0: number; y0: number; x1: number; y1: number } };
+
+/** Rebuilds headings, paragraphs and tables from where each word sits on the page. */
+function layoutHtml(words: Word[]): string {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  const mid = (w: Word) => (w.bbox.y0 + w.bbox.y1) / 2;
+  const heights = words.map((w) => w.bbox.y1 - w.bbox.y0).sort((a, b) => a - b);
+  const typical = heights[Math.floor(heights.length / 2)] || 1;
+
+  const rows: Word[][] = [];
+  for (const w of [...words].sort((a, b) => mid(a) - mid(b))) {
+    const row = rows[rows.length - 1];
+    if (row && Math.abs(mid(w) - mid(row[0])) < typical * 0.6) row.push(w);
+    else rows.push([w]);
+  }
+  const lines = rows.map((row) => {
+    row.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+    const cells: { x0: number; x1: number; text: string }[] = [];
+    for (const w of row) {
+      const last = cells[cells.length - 1];
+      if (last && w.bbox.x0 - last.x1 < typical * 1.5) { last.text += ` ${w.text}`; last.x1 = w.bbox.x1; }
+      else cells.push({ x0: w.bbox.x0, x1: w.bbox.x1, text: w.text });
+    }
+    const y0 = Math.min(...row.map((w) => w.bbox.y0)), y1 = Math.max(...row.map((w) => w.bbox.y1));
+    return { cells, y0, y1 };
+  });
+
+  let html = "";
+  let para: string[] = [];
+  let bottom = 0;
+  const flush = () => { if (para.length) html += `<p>${para.join("<br>")}</p>`; para = []; };
+  for (let i = 0; i < lines.length; i++) {
+    let end = i;
+    while (end < lines.length && lines[end].cells.length > 1) end++;
+    if (end - i > 1) {
+      flush();
+      const block = lines.slice(i, end);
+      const columns: { x0: number; x1: number }[] = [];
+      for (const c of block.flatMap((l) => l.cells).sort((a, b) => a.x0 - b.x0)) {
+        const last = columns[columns.length - 1];
+        if (last && c.x0 <= last.x1) last.x1 = Math.max(last.x1, c.x1);
+        else columns.push({ x0: c.x0, x1: c.x1 });
+      }
+      html += "<table><tbody>" + block.map((l) => "<tr>" + columns.map((col) =>
+        `<td><p>${esc(l.cells.filter((c) => c.x0 >= col.x0 && c.x0 <= col.x1).map((c) => c.text).join(" "))}</p></td>`).join("") + "</tr>").join("") + "</tbody></table>";
+      i = end - 1;
+      continue;
+    }
+    const line = lines[i];
+    const text = line.cells.map((c) => esc(c.text)).join("&emsp;&emsp;");
+    if (line.y1 - line.y0 > typical * 1.6 && text.length < 80) { flush(); html += `<h2>${text}</h2>`; }
+    else {
+      if (line.y0 - bottom > typical * 0.9) flush();
+      para.push(text);
+    }
+    bottom = line.y1;
+  }
+  flush();
+  return html;
 }

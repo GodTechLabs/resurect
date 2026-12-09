@@ -20,6 +20,8 @@ export interface PdfObj {
   font?: FontName;
   /** Ties retyped text to the patch covering the printed words. */
   group?: string;
+  /** Where the printed words sat, for left / centre / right alignment. */
+  box?: { x: number; w: number };
   /** What the retyped text looked like before any change. */
   original?: string;
   id: string;
@@ -216,6 +218,8 @@ export async function pageToDataUrl(
 export interface TextLine {
   x: number; y: number; w: number; h: number; baseline: number; size: number;
   text: string; paper: string; ink: string;
+  /** The patch that hides the printed words, stretched to take in every letter edge. */
+  cover: { x: number; y: number; w: number; h: number };
 }
 
 /** Finds each printed line on a page image, with the colours needed to retype it. Units are PDF points. */
@@ -237,6 +241,28 @@ export async function detectLines(dataUrl: string, scale: number, lang: string):
     const hex = (c: number[]) => "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("");
     // paper is the common light shade, ink the common dark one
     return { paper: hex(px[Math.floor(px.length * 0.8)]), ink: hex(px[Math.floor(px.length * 0.04)]) };
+  };
+
+  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  const lum = (x: number, y: number) => {
+    const i = (y * canvas.width + x) * 4;
+    return (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+  };
+  /** Grows a word box until no letter ink touches its edges, stopping short of ruled lines. */
+  const inkBox = (x0: number, y0: number, x1: number, y1: number, paper: string) => {
+    const dark = parseInt(paper.slice(1, 3), 16) - 50;
+    const max = Math.round((y1 - y0) * 0.25);
+    const box = { x0: Math.max(0, x0), y0: Math.max(0, y0), x1: Math.min(canvas.width - 1, x1), y1: Math.min(canvas.height - 1, y1) };
+    const isLetter = (fixed: number, from: number, to: number, row: boolean) => {
+      let n = 0;
+      for (let v = from; v <= to; v++) if (lum(row ? v : fixed, row ? fixed : v) < dark) n++;
+      return n > 0 && n < (to - from) * 0.7;
+    };
+    for (let i = 0; i < max && box.y0 > 0 && isLetter(box.y0 - 1, box.x0, box.x1, true); i++) box.y0--;
+    for (let i = 0; i < max && box.y1 < canvas.height - 1 && isLetter(box.y1 + 1, box.x0, box.x1, true); i++) box.y1++;
+    for (let i = 0; i < max && box.x0 > 0 && isLetter(box.x0 - 1, box.y0, box.y1, false); i++) box.x0--;
+    for (let i = 0; i < max && box.x1 < canvas.width - 1 && isLetter(box.x1 + 1, box.y0, box.y1, false); i++) box.x1++;
+    return { x: (box.x0 - 2) / scale, y: (box.y0 - 2) / scale, w: (box.x1 - box.x0 + 4) / scale, h: (box.y1 - box.y0 + 4) / scale };
   };
 
   const Tesseract = (await import("tesseract.js")).default;
@@ -266,11 +292,13 @@ export async function detectLines(dataUrl: string, scale: number, lang: string):
         const text = l.text.trim();
         const h = (y1 - y0) / scale, w = (x1 - x0) / scale;
         const fitted = (w * 100) / (measure.measureText(text).width || 1);
+        const shades = colours(x0, y0, x1 - x0, y1 - y0);
         return {
           x: x0 / scale, y: y0 / scale, w, h, text,
           baseline: (l.baseline?.y0 ?? y1 - (y1 - y0) * 0.22) / scale,
           size: Math.min(h * 1.3, Math.max(h * 0.6, fitted)),
-          ...colours(x0, y0, x1 - x0, y1 - y0),
+          ...shades,
+          cover: inkBox(x0, y0, x1, y1, shades.paper),
         };
       });
   } finally {
