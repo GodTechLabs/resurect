@@ -7,17 +7,28 @@ import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/hooks/useAuth";
 import { cn } from "@/lib/utils";
 import {
-  DEFAULTS, PRESETS, aiAvailable, aiRestore, aiTranscribe, exactRestore, loadFiles, ocrPages, toBlob, toCanvas,
-  type PageInput, type Settings,
+  DEFAULTS, DEFAULT_TUNE, PRESETS, aiAvailable, aiRestore, aiTranscribe, exactRestore, loadFiles, normalizeDocument, ocrPages,
+  profileDocument, rotatedPage, suggestTune, toBlob, toCanvas,
+  type DocScale, type PageSize, type PageInput, type PageReport, type Settings, type Tune,
 } from "@/lib/restore";
 import { TEXT_FORMATS, download, textExport, type TextFormat } from "@/lib/export-formats";
 
-type Page = PageInput & { id: number; restored?: string; preview?: string; working?: boolean; error?: string };
+type Page = PageInput & { id: number; restored?: string; preview?: string; working?: boolean; error?: string; report?: PageReport };
 type Format = "pdf" | "png" | "jpeg" | "webp" | TextFormat;
 
 const IMAGE_FORMATS: [Format, string][] = [["pdf", "PDF"], ["png", "PNG image"], ["jpeg", "JPEG image"], ["webp", "WEBP image"]];
 const isText = (f: Format): f is TextFormat => TEXT_FORMATS.some(([v]) => v === f);
 let nextId = 1;
+
+/** One-click starting points for the Document engine. Everything stays adjustable afterwards. */
+const DOC_PRESETS: { id: string; label: string; hint: string; opts: Partial<Settings>; tune: Partial<Tune> }[] = [
+  { id: "faded", label: "Faded ink", hint: "Pale, washed-out writing", opts: { mode: "deep", paper: "white" }, tune: { ink: 280, contrast: 130, cleanup: 120 } },
+  { id: "yellow", label: "Yellowed paper", hint: "Aged paper, keep it readable", opts: { mode: "standard", paper: "cream" }, tune: { ink: 140, warmth: 25, cleanup: 130 } },
+  { id: "photocopy", label: "Noisy photocopy", hint: "Grain and specks", opts: { mode: "standard", paper: "white", colorMode: "grayscale" }, tune: { denoise: 260, despeckle: 100, contrast: 125, sharpen: 80 } },
+  { id: "phone", label: "Phone photo", hint: "Shadows and uneven light", opts: { mode: "standard", paper: "white", straighten: true }, tune: { lighting: 100, ink: 170, contrast: 115, sharpen: 120 } },
+  { id: "book", label: "Book / bound scan", hint: "Gutter shadow and bleed", opts: { mode: "standard", paper: "original" }, tune: { lighting: 100, showThrough: 40, cleanup: 120 } },
+  { id: "ghost", label: "Show-through", hint: "Text visible from the back of the sheet", opts: { mode: "standard", paper: "white" }, tune: { showThrough: 80, cleanup: 150, ink: 120 } },
+];
 
 function Chips<T extends string>({ value, onChange, items }: { value: T; onChange: (v: T) => void; items: [T, string][] }) {
   return (
@@ -57,7 +68,15 @@ export function RestorePage() {
   const [opts, setOpts] = useState<Settings>(DEFAULTS);
   const [preset, setPreset] = useState<string | null>(null);
   const [tab, setTab] = useState<"restore" | "page">("restore");
-  const [engine, setEngine] = useState<"ai" | "exact">("exact");
+  const [engine, setEngine] = useState<"ai" | "exact" | "document">("document");
+  const [scale, setScale] = useState<DocScale>(1);
+  const [tune, setTune] = useState<Tune>(DEFAULT_TUNE);
+  const [trim, setTrim] = useState(0);
+  const [pageSize, setPageSize] = useState<PageSize>("keep");
+  const [skipBlank, setSkipBlank] = useState(true);
+  const [suggestion, setSuggestion] = useState<string[]>([]);
+  const [docPreset, setDocPreset] = useState<string | null>(null);
+  const [docNotes, setDocNotes] = useState<string[]>([]);
   const [ai, setAi] = useState<boolean | null>(null);
   const [busy, setBusy] = useState("");
   const [split, setSplit] = useState(50);
@@ -70,6 +89,7 @@ export function RestorePage() {
 
   const current = pages.find((p) => p.id === sel) ?? pages[0];
   const done = pages.filter((p) => p.restored);
+  const usable = done.filter((p) => !(skipBlank && p.report?.blank));
   const title = pages[0]?.name ?? "Document";
 
   async function add(list: FileList | File[] | null) {
@@ -82,7 +102,49 @@ export function RestorePage() {
     setBusy("");
   }
 
+  /** Turns a page a quarter turn (a copy; the file you added is never changed). */
+  async function rotate(id: number) {
+    const p = pages.find((x) => x.id === id);
+    if (!p) return;
+    try {
+      const next = await rotatedPage(p);
+      patch(id, { ...next, restored: undefined, report: undefined, preview: undefined });
+    } catch (e) { toast.error((e as Error).message); }
+  }
+
+  /** Measures the pages and sets the sliders to suit them, explaining each choice. */
+  async function autoSuggest() {
+    if (!pages.length) return;
+    try {
+      const profiles = await profileDocument(pages.map((p) => p.url), opts.straighten, setBusy);
+      const { tune: t, notes } = suggestTune(profiles);
+      setTune({ ...DEFAULT_TUNE, ...t });
+      setSuggestion(notes);
+      setDocPreset(null);
+    } catch (e) { toast.error((e as Error).message); }
+    setBusy("");
+  }
+
+  /** Document engine: every page is measured first and treated with the same targets. */
+  async function restoreDocument(all: Page[]) {
+    setDocNotes([]);
+    all.forEach((p) => patch(p.id, { working: true, error: undefined, restored: undefined, preview: undefined, report: undefined }));
+    await new Promise((r) => setTimeout(r, 30));
+    try {
+      const { summary } = await normalizeDocument(all.map((p) => p.url), opts, scale, tune, { trim, size: pageSize }, setBusy, (i, url, report) => {
+        patch(all[i].id, { restored: url, report, working: false });
+        setSel(all[i].id);
+      });
+      setDocNotes(summary);
+    } catch (e) {
+      all.forEach((p) => patch(p.id, { working: false, error: (e as Error).message }));
+    }
+    setBusy("");
+  }
+
   async function restore(queue: Page[]) {
+    if (engine === "document") return restoreDocument(pages);
+    setDocNotes([]);
     for (const [i, p] of queue.entries()) {
       setBusy(`Restoring page ${i + 1} of ${queue.length}…`);
       setSel(p.id);
@@ -125,8 +187,14 @@ export function RestorePage() {
   /** The restored pages as one PDF, sized like normal paper. */
   async function buildPdf(): Promise<Blob> {
     const pdf = await PDFDocument.create();
-    for (const p of done) {
-      const c = await toCanvas(p.restored!, 2400);
+    if (engine === "document" && docNotes.length) {
+      // Restoration record travels inside the file.
+      pdf.setProducer("Resurect Document Normalization");
+      pdf.setSubject(`Restored copy. ${docNotes.join(" ")}`.slice(0, 1500));
+      pdf.setKeywords(["restored", "normalized", `strength-${opts.mode}`, `paper-${opts.paper}`, `scale-${scale}x`]);
+    }
+    for (const p of usable) {
+      const c = await toCanvas(p.restored!, engine === "document" && scale > 1 ? 3600 : 2400);
       const img = await pdf.embedJpg(await (await toBlob(c, "image/jpeg")).arrayBuffer());
       const width = img.width > img.height ? 792 : 612;
       const height = (img.height * width) / img.width;
@@ -187,7 +255,7 @@ export function RestorePage() {
   }
 
   const shown = current?.restored ?? current?.preview;
-  const exact = engine === "exact";
+  const exact = engine !== "ai"; // true for the engines that never use AI
 
   return (
     <div className="min-h-screen bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100">
@@ -216,6 +284,10 @@ export function RestorePage() {
                 <img src={shown} alt="Restored page" style={current.restored ? { clipPath: `inset(0 0 0 ${split}%)` } : undefined}
                   className={cn("absolute inset-0 h-full w-full object-contain bg-gray-200 dark:bg-gray-800", !current.restored && "opacity-70 blur-[2px]")} />
               )}
+              {!current.working && !busy && (
+                <button type="button" onClick={() => void rotate(current.id)} aria-label="Rotate page"
+                  className="absolute left-2 bottom-2 z-10 rounded-full bg-black/70 text-white text-[11px] px-2.5 py-1">⟳ Rotate</button>
+              )}
               {current.working && (
                 <div className="absolute inset-0 flex items-center justify-center">
                   <span className="flex items-center gap-2 rounded-full bg-black/80 text-white text-sm px-4 py-2"><Loader2 className="h-4 w-4 animate-spin" /> Restoring…</span>
@@ -233,6 +305,28 @@ export function RestorePage() {
             </div>
           )}
           {current?.error && <p className="text-sm text-red-500">{current.error}</p>}
+          {current?.report && (
+            <div className="rounded-xl border border-gray-200 dark:border-gray-700 p-3 space-y-2 text-xs">
+              <p className="font-semibold text-sm">What was done to this page</p>
+              <ul className="list-disc pl-4 space-y-0.5 text-gray-600 dark:text-gray-300">
+                {current.report.operations.map((o) => <li key={o}>{o}</li>)}
+              </ul>
+              <div className="grid grid-cols-3 gap-2 text-[11px] text-gray-500">
+                <span>Lighting spread<br /><b>{(current.report.before.unevenness * 100).toFixed(0)}% → {(current.report.after.unevenness * 100).toFixed(0)}%</b></span>
+                <span>Ink darkness<br /><b>{(current.report.before.ink * 100).toFixed(0)}% → {(current.report.after.ink * 100).toFixed(0)}%</b></span>
+                <span>Paper grain<br /><b>{(current.report.before.noise * 100).toFixed(1)}% → {(current.report.after.noise * 100).toFixed(1)}%</b></span>
+              </div>
+              <p className="text-[11px] text-gray-400">Dark marks kept: {(current.report.inkRetained * 100).toFixed(1)}%</p>
+              {current.report.warnings.map((w) => <p key={w} className="text-[11px] text-amber-600">{w}</p>)}
+              {docNotes.length > 0 && (
+                <div className="border-t border-gray-200 dark:border-gray-700 pt-2">
+                  <p className="font-semibold text-sm mb-1">Whole document</p>
+                  <ul className="list-disc pl-4 space-y-0.5 text-gray-600 dark:text-gray-300">{docNotes.map((n) => <li key={n}>{n}</li>)}</ul>
+                </div>
+              )}
+              <p className="text-[11px] text-gray-400">Drag across the page above to compare before and after. A record of these steps is saved inside a downloaded PDF.</p>
+            </div>
+          )}
           {pages.length > 0 && (
             <div className="flex gap-3 overflow-x-auto py-2">
               {pages.map((p, i) => (
@@ -256,8 +350,8 @@ export function RestorePage() {
 
         <aside className="space-y-5">
           <Field label="Engine">
-            <div className="grid grid-cols-2 gap-1.5">
-              {([["ai", "AI rebuild", "Redraws the page"], ["exact", "Exact", "Only adjusts pixels"]] as const).map(([v, label, hint]) => (
+            <div className="grid grid-cols-3 gap-1.5">
+              {([["ai", "AI rebuild", "Redraws the page"], ["exact", "Exact", "Adjusts pixels"], ["document", "Document", "Matches all pages"]] as const).map(([v, label, hint]) => (
                 <button key={v} type="button" disabled={v === "ai" && !ai} onClick={() => setEngine(v)} aria-pressed={engine === v}
                   className={cn("rounded-lg border px-2 py-2 text-left disabled:opacity-40", engine === v ? "border-emerald-500 ring-1 ring-emerald-500" : "border-gray-200 dark:border-gray-700")}>
                   <span className="block text-xs font-semibold">{label}</span><span className="block text-[11px] text-gray-400">{hint}</span>
@@ -267,7 +361,9 @@ export function RestorePage() {
             <p className="text-[11px] text-gray-400">
               {ai === null ? "Checking AI…" : !ai ? "AI rebuild is not set up on the server yet. Exact mode works now." : engine === "ai"
                 ? "The AI is told never to change wording, and to keep signatures and stamps. It can still make mistakes, so compare before relying on it."
-                : "Cannot add or change any text. Runs on your device."}
+                : engine === "document"
+                  ? "Measures every page first, then gives them all the same paper, lighting and ink strength. Cannot add or change any text. Runs on your device."
+                  : "Cannot add or change any text. Runs on your device."}
             </p>
           </Field>
 
@@ -282,6 +378,27 @@ export function RestorePage() {
             </div>
           </Field>
 
+          {engine === "document" && (
+            <Field label="Document type">
+              <div className="flex flex-wrap gap-1.5">
+                {DOC_PRESETS.map((p) => (
+                  <button key={p.id} type="button" title={p.hint}
+                    onClick={() => { setOpts((o) => ({ ...o, ...p.opts })); setTune({ ...DEFAULT_TUNE, ...p.tune }); setDocPreset(p.id); setSuggestion([]); }}
+                    className={cn("rounded-full border px-3 py-1 text-xs", docPreset === p.id ? "bg-emerald-600 border-emerald-600 text-white" : "border-gray-200 dark:border-gray-700")}>
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <button type="button" disabled={!pages.length || !!busy} onClick={() => void autoSuggest()}
+                className="w-full rounded-lg border border-emerald-500 text-emerald-600 text-xs font-semibold py-2 disabled:opacity-40">
+                Auto-suggest settings from my pages
+              </button>
+              {suggestion.length > 0 && (
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-gray-500">{suggestion.map((n) => <li key={n}>{n}</li>)}</ul>
+              )}
+            </Field>
+          )}
+
           <div className="flex border-b border-gray-200 dark:border-gray-700">
             {(["restore", "page"] as const).map((t) => (
               <button key={t} type="button" onClick={() => setTab(t)}
@@ -293,6 +410,51 @@ export function RestorePage() {
               <Field label="Strength"><Chips value={opts.mode} onChange={(v) => set("mode", v)} items={[["gentle", "Gentle"], ["standard", "Standard"], ["deep", "Deep"]]} /></Field>
               <Field label="Color"><Chips value={opts.colorMode} onChange={(v) => set("colorMode", v)} items={[["original", "Original"], ["grayscale", "Grayscale"], ["bw", "B & W"]]} /></Field>
               <Field label="Detail"><Chips value={opts.quality} onChange={(v) => set("quality", v)} items={[["medium", "Fast"], ["high", "High"], ["max", "Max"]]} /></Field>
+              {engine === "document" && (
+                <Field label="Resolution">
+                  <Chips value={String(scale) as "1" | "1.5" | "2"} onChange={(v) => setScale(Number(v) as DocScale)} items={[["1", "Original"], ["1.5", "1.5×"], ["2", "2×"]]} />
+                  <p className="text-[11px] text-gray-400">Enlarges smoothly. It cannot add detail or text that is not already on the page.</p>
+                </Field>
+              )}
+              {engine === "document" && (
+                <>
+                  <Field label="Trim empty margins">
+                    <Chips value={String(trim) as "0" | "0.02" | "0.05" | "0.09"} onChange={(v) => setTrim(Number(v))} items={[["0", "Off"], ["0.02", "Tight"], ["0.05", "Normal"], ["0.09", "Loose"]]} />
+                  </Field>
+                  <Field label="Page size">
+                    <Chips value={pageSize} onChange={setPageSize} items={[["keep", "Keep"], ["first", "Match first"], ["typical", "Typical"]]} />
+                    <p className="text-[11px] text-gray-400">Gives every page the same dimensions. Nothing is cropped; short pages get paper-coloured margins.</p>
+                  </Field>
+                  <Toggle label="Leave out blank pages" hint="Pages with no content are skipped in the PDF" checked={skipBlank} onChange={setSkipBlank} />
+                </>
+              )}
+              {engine === "document" && (
+                <Field label="Fine tuning">
+                  <div className="space-y-2.5">
+                    {([
+                      ["lighting", "Lighting correction", 0, 100, "Levels shadows and uneven light"],
+                      ["ink", "Ink strength", 0, 500, "Darkens faded ink; above 100% pushes much harder"],
+                      ["cleanup", "Paper cleanup", 0, 200, "Wipes stains, grain and show-through from paper only"],
+                      ["contrast", "Contrast", 50, 300, "Ink against paper"],
+                      ["brightness", "Brightness", -100, 100, "Lighter or darker overall"],
+                      ["midtones", "Midtones", 50, 200, "The greys between ink and paper"],
+                      ["denoise", "Noise reduction", 0, 500, "Smooths grain, keeps edges"],
+                      ["sharpen", "Sharpness", 0, 500, "Crisper letter edges, no halos"],
+                      ["showThrough", "Show-through", 0, 100, "Fades ghost text from the other side. Never touches real ink"],
+                      ["despeckle", "Remove specks", 0, 200, "Dust and flecks. 0 = off. Letters are kept"],
+                      ["saturation", "Colour strength", 0, 200, "Ink, stamps and photos; paper stays neutral"],
+                      ["warmth", "Paper warmth", -100, 100, "Cooler white to warmer, yellowed paper"],
+                    ] as const).map(([key, label, min, max, hint]) => (
+                      <label key={key} className="block" title={hint}>
+                        <span className="flex justify-between text-xs"><span>{label}</span><span className="tabular-nums text-gray-400">{tune[key]}{key === "brightness" || key === "warmth" ? "" : "%"}</span></span>
+                        <input type="range" min={min} max={max} value={tune[key]} onChange={(e) => setTune((t) => ({ ...t, [key]: Number(e.target.value) }))}
+                          aria-label={label} className="w-full accent-emerald-600" />
+                      </label>
+                    ))}
+                    <button type="button" onClick={() => setTune(DEFAULT_TUNE)} className="text-[11px] text-emerald-600 underline">Reset fine tuning</button>
+                  </div>
+                </Field>
+              )}
               <Toggle label="Enhance photos" hint="AI rebuild only" checked={opts.enhancePhotos} disabled={exact} onChange={(v) => set("enhancePhotos", v)} />
             </div>
           ) : (

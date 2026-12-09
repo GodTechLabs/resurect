@@ -1,5 +1,6 @@
 import { supabase } from "@/lib/supabase";
-import { clean, edgeColour, estimateSkew, findPage } from "@/lib/exact";
+import { clean, edgeColour, estimateSkew, findPage, type Pixels } from "@/lib/exact";
+import { documentSummary, documentTargets, typicalSize, type DocOptions, type Metrics, type PageReport, type Tune } from "@/lib/normalize";
 
 export interface RestoreOptions {
   mode: "gentle" | "standard" | "deep";
@@ -27,7 +28,17 @@ export const PRESETS: { id: string; label: string; opts: Partial<Settings> }[] =
   { id: "vintage", label: "Keep vintage look", opts: { mode: "gentle", paper: "original", colorMode: "original", removeStains: false } },
 ];
 
-export interface PageInput { name: string; blob: Blob; url: string; orientation: RestoreOptions["orientation"] }
+/** What a loaded page turned out to be. "digital" pages already carry real, selectable text. */
+export type PageKind = "scan" | "digital" | "photo";
+export interface PageInput {
+  name: string; blob: Blob; url: string; orientation: RestoreOptions["orientation"];
+  kind?: PageKind;
+  textChars?: number;      // characters of selectable text found in the PDF page
+  embedded?: string;       // that text as HTML, used for editing instead of guessing from pixels
+  scanScore?: number;      // 0-1 how scan-like the picture is (paper grain, uneven light, tilt-free text)
+  readability?: number;    // 0-100 average OCR confidence, filled by checkEditability
+  words?: number;          // words OCR could read
+}
 
 const orient = (w: number, h: number): PageInput["orientation"] =>
   w / h > 1.15 ? "landscape" : w / h < 0.87 ? "portrait" : "square";
@@ -51,9 +62,43 @@ export async function toCanvas(src: string, max = 2200): Promise<HTMLCanvasEleme
   return c;
 }
 
-async function page(name: string, c: HTMLCanvasElement): Promise<PageInput> {
+async function page(name: string, c: HTMLCanvasElement, extra: Partial<PageInput> = {}): Promise<PageInput> {
   const blob = await toBlob(c);
-  return { name, blob, url: URL.createObjectURL(blob), orientation: orient(c.width, c.height) };
+  return { name, blob, url: URL.createObjectURL(blob), orientation: orient(c.width, c.height), ...extra };
+}
+
+/** How scan-like a picture is: noisy paper, uneven light or a non-white background. Digital renders are clean white. */
+function scanScore(c: HTMLCanvasElement): number {
+  const k = Math.min(1, 400 / Math.max(c.width, c.height));
+  const t = document.createElement("canvas");
+  t.width = Math.max(1, Math.round(c.width * k)); t.height = Math.max(1, Math.round(c.height * k));
+  const x = t.getContext("2d", { willReadFrequently: true })!;
+  x.drawImage(c, 0, 0, t.width, t.height);
+  const d = x.getImageData(0, 0, t.width, t.height).data;
+  const lum: number[] = [];
+  for (let i = 0; i < d.length; i += 4) lum.push(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+  const bright = lum.filter((v) => v > 150).sort((a, b) => a - b);
+  if (bright.length < 50) return 0.5;
+  const med = bright[bright.length >> 1];
+  const spread = bright[Math.floor(bright.length * 0.9)] - bright[Math.floor(bright.length * 0.1)];
+  const off = Math.max(0, 255 - med) / 40;           // paper that is not pure white
+  const var_ = Math.min(1, spread / 25);               // grain and uneven light
+  return Math.max(0, Math.min(1, 0.55 * var_ + 0.45 * Math.min(1, off)));
+}
+
+/** Turns PDF text items into simple paragraphs, keeping line breaks where the page has them. */
+function embeddedHtml(items: { str: string; transform: number[]; hasEOL?: boolean }[]): string {
+  const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  const lines: { y: number; text: string; size: number }[] = [];
+  for (const it of items) {
+    if (!it.str.trim() && !it.hasEOL) continue;
+    const y = Math.round(it.transform[5] / 3), size = Math.abs(it.transform[3]) || 10;
+    const last = lines[lines.length - 1];
+    if (last && Math.abs(last.y - y) <= 1) last.text += it.str;
+    else lines.push({ y, text: it.str, size });
+  }
+  const body = lines.map((l) => l.size).sort((a, b) => a - b)[lines.length >> 1] || 10;
+  return lines.filter((l) => l.text.trim()).map((l) => (l.size > body * 1.25 ? `<h2>${esc(l.text.trim())}</h2>` : `<p>${esc(l.text.trim())}</p>`)).join("");
 }
 
 async function fromPdf(file: File): Promise<PageInput[]> {
@@ -73,7 +118,15 @@ async function fromPdf(file: File): Promise<PageInput[]> {
     c.width = Math.round(viewport.width);
     c.height = Math.round(viewport.height);
     await p.render({ canvas: c, viewport, background: "#fff" }).promise;
-    out.push(await page(`${file.name.replace(/\.pdf$/i, "")} page ${i}`, c));
+    let chars = 0, embedded = "";
+    try {
+      const tc = await p.getTextContent();
+      chars = tc.items.reduce((n, it) => n + ("str" in it ? it.str.trim().length : 0), 0);
+      if (chars >= 25) embedded = embeddedHtml(tc.items.filter((it) => "str" in it) as never);
+    } catch { /* no text layer */ }
+    out.push(await page(`${file.name.replace(/\.pdf$/i, "")} page ${i}`, c, {
+      kind: chars >= 25 ? "digital" : "scan", textChars: chars, embedded: embedded || undefined, scanScore: scanScore(c),
+    }));
   }
   return out;
 }
@@ -86,7 +139,7 @@ export async function loadFiles(files: File[]): Promise<{ pages: PageInput[]; er
       if (/\.pdf$/i.test(f.name) || f.type === "application/pdf") pages.push(...(await fromPdf(f)));
       else {
         const url = URL.createObjectURL(f);
-        try { pages.push(await page(f.name.replace(/\.[^.]+$/, ""), await toCanvas(url))); }
+        try { const c = await toCanvas(url); pages.push(await page(f.name.replace(/\.[^.]+$/, ""), c, { kind: "photo", scanScore: scanScore(c) })); }
         finally { URL.revokeObjectURL(url); }
       }
     } catch {
@@ -205,7 +258,7 @@ export async function exactRestore(src: string, o: Settings): Promise<string> {
 
 /* ───────── on-device text recognition ───────── */
 
-export async function ocrPages(srcs: string[], onProgress: (m: string) => void): Promise<string[]> {
+export async function ocrPages(srcs: string[], onProgress: (m: string) => void, onQuality?: (i: number, confidence: number, words: number) => void): Promise<string[]> {
   const { createWorker } = await import("tesseract.js");
   const worker = await createWorker("eng");
   try {
@@ -214,7 +267,9 @@ export async function ocrPages(srcs: string[], onProgress: (m: string) => void):
       onProgress(`Reading page ${i + 1} of ${srcs.length}…`);
       const { data } = await worker.recognize(src, {}, { blocks: true });
       const words = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines.flatMap((l) => l.words)));
-      out.push(layoutHtml(words.filter((w) => w.text.trim() && w.confidence > 20)));
+      const kept = words.filter((w) => w.text.trim() && w.confidence > 20);
+      onQuality?.(i, kept.length ? kept.reduce((n, w) => n + w.confidence, 0) / kept.length : 0, kept.length);
+      out.push(layoutHtml(kept));
     }
     return out;
   } finally { await worker.terminate(); }
@@ -279,4 +334,142 @@ function layoutHtml(words: Word[]): string {
   }
   flush();
   return html;
+}
+
+/* ───────── document engine: measures every page, then treats them all alike ───────── */
+
+export type { PageReport, Tune };
+export { DEFAULT_TUNE, suggestTune } from "@/lib/normalize";
+export type PageSize = "keep" | "first" | "typical";
+export type DocScale = 1 | 1.5 | 2;
+
+/** A page as a canvas, straightened and cropped like Exact mode when asked. */
+async function prepared(src: string, max: number, straighten: boolean): Promise<HTMLCanvasElement> {
+  let c = await toCanvas(src, max);
+  if (straighten) {
+    const read = (cv: HTMLCanvasElement) => cv.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, cv.width, cv.height);
+    const tilt = estimateSkew(read(c));
+    if (tilt) {
+      const [r, g, b] = edgeColour(read(c));
+      c = turned(c, -tilt, `rgb(${r},${g},${b})`);
+    }
+    const box = findPage(read(c));
+    if (box) {
+      const cropped = document.createElement("canvas");
+      cropped.width = box.w;
+      cropped.height = box.h;
+      cropped.getContext("2d")!.drawImage(c, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+      c = cropped;
+    }
+  }
+  return c;
+}
+
+/** A page turned a quarter turn clockwise, as a new input (the original file is never touched). */
+export async function rotatedPage(p: PageInput): Promise<PageInput> {
+  const src = await toCanvas(p.url, 6000);
+  const c = document.createElement("canvas");
+  c.width = src.height;
+  c.height = src.width;
+  const ctx = c.getContext("2d")!;
+  ctx.translate(c.width, 0);
+  ctx.rotate(Math.PI / 2);
+  ctx.drawImage(src, 0, 0);
+  const blob = await toBlob(c);
+  return { name: p.name, blob, url: URL.createObjectURL(blob), orientation: orient(c.width, c.height) };
+}
+
+/** A worker that does the pixel work off the main thread. Close it when finished. */
+function openWorker() {
+  const worker = new Worker(new URL("./normalize.worker.ts", import.meta.url), { type: "module" });
+  let job = 0;
+  const call = <T,>(msg: Record<string, unknown>, transfer: Transferable[] = []) => new Promise<T>((resolve, reject) => {
+    const id = ++job;
+    const on = (e: MessageEvent) => {
+      if (e.data.id !== id) return;
+      worker.removeEventListener("message", on);
+      if (e.data.error) reject(new Error(e.data.error)); else resolve(e.data as T);
+    };
+    worker.addEventListener("message", on);
+    worker.postMessage({ ...msg, id }, transfer);
+  });
+  return { call, close: () => worker.terminate() };
+}
+
+const grab = (c: HTMLCanvasElement): Pixels => {
+  const im = c.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, c.width, c.height);
+  return { data: im.data, width: im.width, height: im.height };
+};
+const canvasOf = (px: Pixels) => {
+  const c = document.createElement("canvas");
+  c.width = px.width;
+  c.height = px.height;
+  c.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(px.data), px.width, px.height), 0, 0);
+  return c;
+};
+
+/** Measures every page (used for suggestions, and as pass 1 of the normalization). */
+export async function profileDocument(srcs: string[], straighten: boolean, onStatus: (m: string) => void = () => {}): Promise<Metrics[]> {
+  const w = openWorker();
+  try {
+    const out: Metrics[] = [];
+    for (const [i, src] of srcs.entries()) {
+      onStatus(`Measuring page ${i + 1} of ${srcs.length}…`);
+      const px = grab(await prepared(src, 1000, straighten));
+      out.push((await w.call<{ metrics: Metrics }>({ type: "profile", px }, [px.data.buffer])).metrics);
+    }
+    return out;
+  } finally { w.close(); }
+}
+
+export interface DocExtras { trim: number; size: PageSize }
+
+/**
+ * Document-wide normalization. Pass 1 measures every page. Pass 2 treats each page with the same
+ * targets, so pages scanned under different light, on different paper, look like one document.
+ * Pass 3 (optional) gives every page the same dimensions. Heavy work runs in a Web Worker.
+ * Pixels only: no AI, no text reading, nothing redrawn.
+ */
+export async function normalizeDocument(
+  srcs: string[], o: Settings, scale: DocScale, tune: Partial<Tune>, extra: DocExtras,
+  onStatus: (m: string) => void,
+  onPage: (index: number, url: string, report: PageReport) => void,
+): Promise<{ summary: string[]; reports: PageReport[] }> {
+  const opts: DocOptions = {
+    strength: o.mode, paper: o.paper, colorMode: o.colorMode, removeStains: o.removeStains, denoise: true, sharpen: true, scale, tune, trim: extra.trim,
+  };
+  const w = openWorker();
+  try {
+    const profiles = await profileDocument(srcs, o.straighten, onStatus);
+    const targets = documentTargets(profiles, opts);
+    const max = o.quality === "medium" ? 1600 : o.quality === "high" ? 2200 : 3000;
+    const reports: PageReport[] = [];
+    const done: { px: Pixels }[] = [];
+    for (const [i, src] of srcs.entries()) {
+      onStatus(`Normalizing page ${i + 1} of ${srcs.length}…`);
+      const px = grab(await prepared(src, max, o.straighten));
+      const out = await w.call<{ px: Pixels; report: PageReport }>({ type: "normalize", px, targets, opts }, [px.data.buffer]);
+      reports.push(out.report);
+      done.push({ px: out.px });
+      onPage(i, canvasOf(out.px).toDataURL("image/png"), out.report);
+    }
+    const summary = documentSummary(reports, targets, opts);
+    if (extra.size !== "keep" && done.length > 1) {
+      const dims = done.map((d) => ({ width: d.px.width, height: d.px.height }));
+      const goal = extra.size === "first" ? dims[0] : typicalSize(dims);
+      const paper = targets.paper.map(Math.round) as [number, number, number];
+      for (const [i, d] of done.entries()) {
+        onStatus(`Matching page size ${i + 1} of ${done.length}…`);
+        const px = { data: new Uint8ClampedArray(d.px.data), width: d.px.width, height: d.px.height };
+        const fitted = await w.call<{ px: Pixels }>({ type: "fit", px, width: goal.width, height: goal.height, paper }, [px.data.buffer]);
+        onPage(i, canvasOf(fitted.px).toDataURL("image/png"), reports[i]);
+      }
+      summary.push(`Every page was fitted to the same size (${goal.width}×${goal.height}) without cropping.`);
+    }
+    const blanks = reports.map((r, i) => (r.blank ? i + 1 : 0)).filter(Boolean);
+    if (blanks.length) summary.push(`Looks blank: page${blanks.length > 1 ? "s" : ""} ${blanks.join(", ")}. You can leave them out of the download.`);
+    return { summary, reports };
+  } finally {
+    w.close();
+  }
 }
