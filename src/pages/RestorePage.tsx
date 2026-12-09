@@ -8,12 +8,12 @@ import { useAuth } from "@/hooks/useAuth";
 import { cn } from "@/lib/utils";
 import {
   DEFAULTS, DEFAULT_TUNE, PRESETS, aiAvailable, aiRestore, aiTranscribe, exactRestore, loadFiles, normalizeDocument, ocrPages,
-  profileDocument, rotatedPage, suggestTune, toBlob, toCanvas,
+  assessScan, profileDocument, rotatedPage, suggestTune, toBlob, toCanvas,
   type DocScale, type PageSize, type PageInput, type PageReport, type Settings, type Tune,
 } from "@/lib/restore";
 import { TEXT_FORMATS, download, textExport, type TextFormat } from "@/lib/export-formats";
 
-type Page = PageInput & { id: number; restored?: string; preview?: string; working?: boolean; error?: string; report?: PageReport };
+type Page = PageInput & { ocrHtml?: string; id: number; restored?: string; preview?: string; working?: boolean; error?: string; report?: PageReport };
 type Format = "pdf" | "png" | "jpeg" | "webp" | TextFormat;
 
 const IMAGE_FORMATS: [Format, string][] = [["pdf", "PDF"], ["png", "PNG image"], ["jpeg", "JPEG image"], ["webp", "WEBP image"]];
@@ -89,6 +89,7 @@ export function RestorePage() {
 
   const current = pages.find((p) => p.id === sel) ?? pages[0];
   const done = pages.filter((p) => p.restored);
+  const scan = assessScan(pages);
   const usable = done.filter((p) => !(skipBlank && p.report?.blank));
   const title = pages[0]?.name ?? "Document";
 
@@ -102,13 +103,29 @@ export function RestorePage() {
     setBusy("");
   }
 
+  /** Reads every scanned page once, so we can say how editable it is. The text is kept for the editable export. */
+  async function checkEditability() {
+    const todo = pages.filter((p) => p.kind !== "digital");
+    if (!todo.length) return;
+    try {
+      const results: { id: number; c: number; w: number }[] = [];
+      const html = await ocrPages(todo.map((p) => p.url), setBusy, (i, c, w) => results.push({ id: todo[i].id, c, w }));
+      setPages((ps) => ps.map((x) => {
+        const i = todo.findIndex((t) => t.id === x.id);
+        const r = results.find((q) => q.id === x.id);
+        return i < 0 || !r ? x : { ...x, ocrHtml: html[i], readability: Math.round(r.c), words: r.w };
+      }));
+    } catch (e) { toast.error((e as Error).message); }
+    setBusy("");
+  }
+
   /** Turns a page a quarter turn (a copy; the file you added is never changed). */
   async function rotate(id: number) {
     const p = pages.find((x) => x.id === id);
     if (!p) return;
     try {
       const next = await rotatedPage(p);
-      patch(id, { ...next, restored: undefined, report: undefined, preview: undefined });
+      patch(id, { ...next, restored: undefined, report: undefined, preview: undefined, ocrHtml: undefined, readability: undefined, words: undefined });
     } catch (e) { toast.error((e as Error).message); }
   }
 
@@ -177,7 +194,12 @@ export function RestorePage() {
         texts = null;
       }
     }
-    texts ??= await ocrPages(done.map((p) => p.url), setBusy);
+    if (!texts) {
+      // Real text from digital pages, cached reading from the check, and a fresh reading only for what is left.
+      const need = done.filter((p) => !p.embedded && !p.ocrHtml);
+      const fresh = need.length ? await ocrPages(need.map((p) => p.url), setBusy) : [];
+      texts = done.map((p) => p.embedded ?? p.ocrHtml ?? fresh[need.indexOf(p)] ?? "");
+    }
     // Signatures and stamps cannot be typed, so each restored page travels with its text.
     const scans: string[] = [];
     for (const p of done) scans.push((await toCanvas(p.restored!, 1000)).toDataURL("image/jpeg", 0.8));
@@ -338,12 +360,35 @@ export function RestorePage() {
                   <span className="absolute bottom-1 left-1 rounded-full bg-black/80 text-white text-[10px] h-4 min-w-4 px-1 flex items-center justify-center">
                     {p.restored ? <Check className="h-3 w-3" /> : p.error ? <AlertCircle className="h-3 w-3" /> : i + 1}
                   </span>
+                  {p.kind && (
+                    <span title={p.readability !== undefined ? `Readability ${p.readability}%` : undefined}
+                      className={cn("absolute bottom-1 right-1 rounded-full text-[9px] px-1.5 h-4 flex items-center text-white",
+                        p.kind === "digital" ? "bg-emerald-600" : p.readability !== undefined && p.readability < 60 ? "bg-amber-600" : "bg-slate-600")}>
+                      {p.kind === "digital" ? "Text" : p.readability !== undefined ? `${p.readability}%` : p.kind === "photo" ? "Photo" : "Scan"}
+                    </span>
+                  )}
                   <button type="button" disabled={!!busy} aria-label="Remove page" onClick={() => setPages((ps) => ps.filter((x) => x.id !== p.id))}
                     className="absolute -top-1.5 -right-1.5 rounded-full bg-white dark:bg-gray-700 shadow p-0.5"><X className="h-3 w-3" /></button>
                 </div>
               ))}
               <button type="button" onClick={() => input.current?.click()} aria-label="Add pages"
                 className="h-24 w-18 shrink-0 rounded-lg border-2 border-dashed border-gray-300 dark:border-gray-700 flex items-center justify-center"><Plus className="h-5 w-5" /></button>
+            </div>
+          )}
+          {scan && (
+            <div role="status" className={cn("rounded-xl border p-3 text-xs space-y-1.5",
+              scan.tone === "good" ? "border-emerald-500/50" : scan.tone === "warn" ? "border-amber-500/60" : "border-gray-300 dark:border-gray-700")}>
+              <p className="text-sm font-semibold">{scan.headline}</p>
+              <ul className="list-disc pl-4 space-y-0.5 text-gray-500">{scan.details.map((d) => <li key={d}>{d}</li>)}</ul>
+              {scan.needsOcr > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button type="button" disabled={!!busy} onClick={() => void checkEditability()}
+                    className="rounded-lg bg-emerald-600 text-white font-semibold px-3 py-1.5 disabled:opacity-40">Check editability</button>
+                  <button type="button" disabled={!!busy} onClick={() => { setEngine("document"); void autoSuggest(); }}
+                    className="rounded-lg border border-emerald-500 text-emerald-600 font-semibold px-3 py-1.5 disabled:opacity-40">Prepare for editing</button>
+                </div>
+              )}
+              <p className="text-[11px] text-gray-400">Reading happens on your device. Check the text against the page before you rely on it.</p>
             </div>
           )}
         </section>

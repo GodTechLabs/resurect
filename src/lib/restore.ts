@@ -473,3 +473,40 @@ export async function normalizeDocument(
     w.close();
   }
 }
+
+/* ───────── scan detection ───────── */
+
+export interface ScanAssessment {
+  tone: "info" | "warn" | "good";
+  headline: string;
+  details: string[];
+  needsOcr: number;      // pages with no selectable text
+  digital: number;       // pages that already have real text
+  lowReadability: number[]; // 1-based pages OCR could barely read
+}
+
+/** Reads what the loaded pages are and what that means for editing, in plain words. */
+export function assessScan(pages: PageInput[]): ScanAssessment | null {
+  if (!pages.length) return null;
+  const scans = pages.filter((p) => p.kind !== "digital");
+  const digital = pages.length - scans.length;
+  const checked = scans.filter((p) => p.readability !== undefined);
+  const low = pages.flatMap((p, i) => (p.kind !== "digital" && p.readability !== undefined && p.readability < 60 ? [i + 1] : []));
+  const details: string[] = [];
+  const faint = scans.filter((p) => (p.scanScore ?? 0) > 0.55).length;
+  if (faint) details.push(`${faint} page${faint > 1 ? "s show" : " shows"} typical scan signs: grain, uneven light or off-white paper.`);
+  if (digital) details.push(`${digital} page${digital > 1 ? "s have" : " has"} real selectable text, so editing uses that text exactly, with no guessing from pixels.`);
+  if (checked.length) {
+    const avg = Math.round(checked.reduce((n, p) => n + (p.readability ?? 0), 0) / checked.length);
+    details.push(`Reading check: ${avg}% average confidence across ${checked.length} page${checked.length > 1 ? "s" : ""}.`);
+  }
+  if (low.length) details.push(`Page${low.length > 1 ? "s" : ""} ${low.join(", ")} read poorly. Run the Document engine first (try 2×), then edit.`);
+  if (scans.length && !checked.length) details.push("Press Check editability to see how well each page can be read before you edit.");
+  if (!scans.length) return { tone: "good", headline: "Real text found. This file is already editable.", details, needsOcr: 0, digital, lowReadability: low };
+  const headline = digital
+    ? `Mixed file: ${scans.length} scanned page${scans.length > 1 ? "s" : ""} and ${digital} digital`
+    : scans.every((p) => p.kind === "photo")
+      ? `${scans.length > 1 ? "These are pictures" : "This is a picture"}, not text`
+      : `Scanned document: ${scans.length} page${scans.length > 1 ? "s" : ""} with no selectable text`;
+  return { tone: low.length ? "warn" : "info", headline, details, needsOcr: scans.length, digital, lowReadability: low };
+}
