@@ -1,5 +1,6 @@
 import {
   PDFDocument, rgb, degrees, StandardFonts, PDFName, PDFString, PDFArray,
+  pushGraphicsState, popGraphicsState, concatTransformationMatrix,
   type PDFFont, type PDFPage,
 } from "pdf-lib";
 import * as pdfjsLib from "pdfjs-dist";
@@ -327,6 +328,33 @@ export async function ocrPage(
 
 /* ────────────── document-level edits (all return new bytes) ────────────── */
 
+/**
+ * The page as the reader sees it: rotated and cropped. `matrix` maps that space
+ * (origin bottom-left, size width x height) into the PDF's own coordinates.
+ */
+function displaySpace(page: PDFPage) {
+  const m = page.getMediaBox(), c = page.getCropBox();
+  const x0 = Math.max(m.x, c.x), y0 = Math.max(m.y, c.y);
+  const w = Math.min(m.x + m.width, c.x + c.width) - x0, h = Math.min(m.y + m.height, c.y + c.height) - y0;
+  const angle = ((page.getRotation().angle % 360) + 360) % 360;
+  type M = [number, number, number, number, number, number];
+  const matrix: M =
+    angle === 90 ? [0, 1, -1, 0, x0 + w, y0]
+      : angle === 180 ? [-1, 0, 0, -1, x0 + w, y0 + h]
+        : angle === 270 ? [0, -1, 1, 0, x0, y0 + h]
+          : [1, 0, 0, 1, x0, y0];
+  const side = angle === 90 || angle === 270;
+  return { angle, matrix, width: side ? h : w, height: side ? w : h };
+}
+
+/** Runs pdf-lib drawing calls in display coordinates. */
+function inDisplaySpace(page: PDFPage, draw: (width: number, height: number) => void) {
+  const { matrix, width, height } = displaySpace(page);
+  page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...matrix));
+  draw(width, height);
+  page.pushOperators(popGraphicsState());
+}
+
 export async function mutate(
   bytes: Uint8Array,
   fn: (doc: PDFDocument) => Promise<void> | void
@@ -385,8 +413,7 @@ export const addPageNumbers = (
 ) =>
   mutate(bytes, async (doc) => {
     const font = await doc.embedFont(StandardFonts.Helvetica);
-    doc.getPages().forEach((p, i) => {
-      const { width, height } = p.getSize();
+    doc.getPages().forEach((p, i) => inDisplaySpace(p, (width, height) => {
       const label = String(i + startAt);
       const w = font.widthOfTextAtSize(label, 10);
       const pos =
@@ -396,7 +423,7 @@ export const addPageNumbers = (
             ? { x: width - w - 40, y: 24 }
             : { x: width - w - 40, y: height - 34 };
       p.drawText(label, { ...pos, font, size: 10, color: rgb(0.35, 0.35, 0.35) });
-    });
+    }));
   });
 
 /** Trims the visible area. Inset values are points taken off each edge. */
@@ -410,10 +437,13 @@ export const cropPages = (
     for (const n of pages) {
       const p = all[n - 1];
       if (!p) continue;
-      const { width, height } = p.getSize();
-      const w = Math.max(20, width - inset.left - inset.right);
-      const h = Math.max(20, height - inset.top - inset.bottom);
-      p.setCropBox(inset.left, inset.bottom, w, h);
+      const { angle } = displaySpace(p);
+      const { top: t, right: r, bottom: b, left: l } = inset;
+      // which screen edge each of the PDF's own edges currently is
+      const [left, bottom, right, top] =
+        angle === 90 ? [t, l, b, r] : angle === 180 ? [r, t, l, b] : angle === 270 ? [b, r, t, l] : [l, b, r, t];
+      const m = p.getMediaBox();
+      p.setCropBox(m.x + left, m.y + bottom, Math.max(20, m.width - left - right), Math.max(20, m.height - bottom - top));
     }
   });
 
@@ -470,8 +500,7 @@ export const addWatermark = (bytes: Uint8Array, text: string, color: string, opa
   mutate(bytes, async (doc) => {
     const font = await doc.embedFont(StandardFonts.HelveticaBold);
     const { r, g, b } = hexToRgb(color);
-    doc.getPages().forEach((p) => {
-      const { width, height } = p.getSize();
+    doc.getPages().forEach((p) => inDisplaySpace(p, (width, height) => {
       const size = Math.min(width, height) / (text.length * 0.42 || 6);
       const w = font.widthOfTextAtSize(text, size);
       p.drawText(text, {
@@ -483,7 +512,7 @@ export const addWatermark = (bytes: Uint8Array, text: string, color: string, opa
         opacity,
         rotate: degrees(45),
       });
-    });
+    }));
   });
 
 /* ────────────── baking annotations into the PDF ────────────── */
@@ -525,7 +554,8 @@ export async function bakeObjects(bytes: Uint8Array, objs: PdfObj[]): Promise<Ui
   for (const o of objs) {
     const page = pages[o.page - 1];
     if (!page) continue;
-    const H = page.getSize().height;
+    const { matrix, height: H } = displaySpace(page);
+    page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...matrix));
     const { r, g, b } = hexToRgb(o.color);
     const col = rgb(r, g, b);
     const flip = (y: number) => H - y;
@@ -633,7 +663,7 @@ export async function bakeObjects(bytes: Uint8Array, objs: PdfObj[]): Promise<Ui
         break;
       }
       case "redact":
-        // Paints over the area opaquely, then removes nothing else — visual redaction.
+        // Painted here; flattenToImages() below is what removes the content underneath.
         page.drawRectangle({ x: o.x, y: flip(o.y + o.h), width: o.w, height: o.h, color: rgb(0, 0, 0) });
         break;
       case "note": {
@@ -690,12 +720,52 @@ export async function bakeObjects(bytes: Uint8Array, objs: PdfObj[]): Promise<Ui
           start: { x: o.x, y: flip(o.y + o.h) }, end: { x: o.x + o.w, y: flip(o.y + o.h) },
           thickness: 1, color: col,
         });
-        addLinkAnnotation(doc, page, [o.x, flip(o.y + o.h), o.x + o.w, flip(o.y)], o.href);
+        // annotations are not affected by the drawing matrix, so map the corners ourselves
+        const [a, b2, c, d, e, f] = matrix;
+        const at = (u: number, v: number) => [a * u + c * v + e, b2 * u + d * v + f];
+        const [x1, y1] = at(o.x, flip(o.y + o.h)), [x2, y2] = at(o.x + o.w, flip(o.y));
+        addLinkAnnotation(doc, page, [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)], o.href);
         break;
       }
     }
+    page.pushOperators(popGraphicsState());
   }
-  return doc.save();
+  const out = await doc.save();
+  // A black box on top hides nothing: the words are still in the file. Rebuild it from pictures.
+  return objs.some((o) => o.kind === "redact") ? flattenToImages(out) : out;
+}
+
+/**
+ * Builds a brand-new PDF containing only a rendering of each page. Nothing from the
+ * source file (text, hidden objects, annotations, form values, metadata) is carried over,
+ * which is what makes a redaction permanent.
+ */
+export async function flattenToImages(bytes: Uint8Array): Promise<Uint8Array> {
+  const task = pdfjsLib.getDocument({
+    data: bytes.slice(), wasmUrl: "/pdfjs/wasm/", cMapUrl: "/pdfjs/cmaps/", cMapPacked: true,
+    standardFontDataUrl: "/pdfjs/standard_fonts/", iccUrl: "/pdfjs/iccs/",
+  });
+  const src = await task.promise;
+  try {
+    const out = await PDFDocument.create();
+    const canvas = document.createElement("canvas");
+    for (let i = 1; i <= src.numPages; i++) {
+      const page = await src.getPage(i);
+      const base = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: Math.min(200 / 72, 4000 / Math.max(base.width, base.height)) });
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      await page.render({ canvas, viewport, background: "#fff", intent: "print" }).promise;
+      const blob = await new Promise<Blob>((res, rej) =>
+        canvas.toBlob((b) => (b ? res(b) : rej(new Error("Could not apply the redaction."))), "image/jpeg", 0.9));
+      const img = await out.embedJpg(await blob.arrayBuffer());
+      out.addPage([base.width, base.height]).drawImage(img, { x: 0, y: 0, width: base.width, height: base.height });
+      page.cleanup();
+    }
+    return await out.save();
+  } finally {
+    await task.destroy();
+  }
 }
 
 export function downloadBytes(bytes: Uint8Array, filename: string, mime = "application/pdf") {

@@ -530,7 +530,8 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     if (!bytes) return;
     const pages = parsePageRange(splitRange, pageCount);
     if (!pages.length) { toast.error("Enter pages like 1-3, 5"); return; }
-    downloadBytes(await extractPages(bytes, pages), `${fileName}-pages.pdf`);
+    // from the edited file, so pending redactions can't be left out
+    downloadBytes(await extractPages((await flatten())!, pages), `${fileName}-pages.pdf`);
     setModal(null);
     toast.success(`Exported ${pages.length} page${pages.length > 1 ? "s" : ""}`);
   });
@@ -540,7 +541,9 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
     const pages = imgRange.trim() ? parsePageRange(imgRange, pageCount) : [page];
     if (!pages.length) { toast.error("Enter pages like 1-3, 5"); return; }
     const ext = imgFmt === "image/png" ? "png" : "jpg";
-    for (const n of pages) downloadBlob(await pageToBlob(pdfDoc, n, imgDpi, imgFmt), `${fileName}-p${n}.${ext}`);
+    const src = objs.length ? await openPdf((await flatten())!) : pdfDoc;
+    for (const n of pages) downloadBlob(await pageToBlob(src, n, imgDpi, imgFmt), `${fileName}-p${n}.${ext}`);
+    if (src !== pdfDoc) void src.loadingTask.destroy();
     setModal(null);
     toast.success(`Saved ${pages.length} image${pages.length > 1 ? "s" : ""}`);
   });
@@ -576,8 +579,12 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
   });
 
   const doSave = () => run("Saving", async () => {
+    if (!onSaveBytes) return;
+    if (objs.some((o) => o.kind === "redact") && !window.confirm(
+      "Saving applies your redactions permanently. The content under them is deleted, and every page of this document becomes an image (text will no longer be selectable). This replaces the saved file. Continue?",
+    )) return;
     const out = await flatten();
-    if (!out || !onSaveBytes) return;
+    if (!out) return;
     await onSaveBytes(out);
     const kept = Object.fromEntries(Object.entries(lines).map(([n, list]) => [n, list.flatMap((l) => {
       const o = objs.find((v) => v.kind === "text" && v.group === `${n}:${l.x}:${l.y}`);
@@ -675,6 +682,12 @@ export function PdfEditor({ load, fileName = "document", onSaveBytes, onDirtyCha
                   ))}
                 </div>
               </div>
+
+              {tool === "redact" && (
+                <p className="text-[10px] text-gray-500 leading-snug">
+                  Drag over what to remove. It is deleted for good when you Save or Download, and the pages become images so nothing can be recovered.
+                </p>
+              )}
 
               {tool === "stamp" && (
                 <div>
